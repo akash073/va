@@ -1,0 +1,10 @@
+Model,Architecture,Resolution,Classes,Parameters,Registered Parameters,Epochs,Accuracy (%),Macro F1 (%),Size (MB),Output Shape,Status,Error
+genuine_resnet50_mnist,ResNet50,224x224,10.0,23528522.0,23528522.0,10.0,99.6,99.59654414157232,90.06,"(1, 10)",Loaded successfully,
+N1_modified_resnet50,ResNet50,224x224,10.0,19065930.0,19065930.0,10.0,99.66000000000001,99.6586398149162,73.01,"(1, 10)",Loaded successfully,
+N2_reduced_resnet50,,,,,,,,,,,Failed,saved_verification_models_mnist\N2_reduced_resnet50.pth
+N3_int8_dynamic,,,,,,,,,,,Failed,saved_verification_models_mnist\N3_int8_dynamic.pth
+N3_int8_full,,,,,,,,,,,Failed,saved_verification_models_mnist\N3_int8_full.pth
+N4_pruned50,,,,,,,,,,,Failed,saved_verification_models_mnist\N4_pruned50.pth
+N5_res160,,,,,,,,,,,Failed,saved_verification_models_mnist\N5_res160.pth
+N6_random_w,,,,,,,,,,,Failed,saved_verification_models_mnist\N6_random_w.pth
+N7_padded_mimic,,,,,,,,,,,Failed,saved_verification_models_mnist\N7_padded_mimic.pth
