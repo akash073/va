@@ -1,3 +1,4 @@
 *.json
 data/**/*
-test_results/**/*
+code_for_acl/codeeval_2025/**/*
+code_for_acl/apps_2021/**/*
