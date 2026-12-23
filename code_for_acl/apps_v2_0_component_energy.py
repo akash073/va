@@ -26,7 +26,7 @@ os.environ["COMPONENT_ENERGY"] = "1"
 os.environ["COMPONENT_ENERGY_TASK_LIMIT"] = "0"
 os.environ["COMPONENT_ENERGY_LAYERS"] = "all"
 os.environ["COMPONENT_ENERGY_REPEATS"] = "1"
-
+os.environ["COMPONENT_ENERGY_PROJECTIONS"] = "1"
 # ============================================================
 
 
