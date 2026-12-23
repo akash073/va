@@ -15,10 +15,10 @@ MODEL_IDS = [
     "infly/OpenCoder-1.5B-Instruct",
     "01-ai/Yi-Coder-1.5B-Chat",
 
-    # ~3B
-    "Qwen/Qwen2.5-Coder-3B-Instruct",
-    "stabilityai/stable-code-instruct-3b",
-    "ibm-granite/granite-3b-code-instruct-128k",
+    # # ~3B
+    # "Qwen/Qwen2.5-Coder-3B-Instruct",
+    # "stabilityai/stable-code-instruct-3b",
+    # "ibm-granite/granite-3b-code-instruct-128k",
 ]
 
 # ============= FULL DATASET CONFIGURATION =============

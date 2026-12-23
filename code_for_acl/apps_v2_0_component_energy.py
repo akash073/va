@@ -9,10 +9,10 @@ MODEL_IDS = [
     "infly/OpenCoder-1.5B-Instruct",
     "01-ai/Yi-Coder-1.5B-Chat",
 
-    # ~3B
-    "Qwen/Qwen2.5-Coder-3B-Instruct",
-    "stabilityai/stable-code-instruct-3b",
-    "ibm-granite/granite-3b-code-instruct-128k",
+    # # ~3B
+    # "Qwen/Qwen2.5-Coder-3B-Instruct",
+    # "stabilityai/stable-code-instruct-3b",
+    # "ibm-granite/granite-3b-code-instruct-128k",
 ]
 # ================= EXPERIMENT CONFIGURATION =================
 import os
@@ -206,7 +206,19 @@ elif __name__ == '__main__' and os.environ.get('APPS_MODEL_WORKER') != '1':
     mode = os.environ.get('APPS_MODE', 'collect').lower()
     if mode in ('regrade', 'replay') and not selected:
         raise ValueError('Set APPS_MODEL_ID and RUN_ID for regrade/replay')
-    run_id = os.environ.get('RUN_ID') or (time.strftime('%Y%m%dT%H%M%S') + '_' + uuid.uuid4().hex[:8])
+    # Persistent batch ID; override RUN_ID to adopt an existing interrupted batch.
+    import json
+    root = Path(os.environ.get('APPS_ROOT', str(Path.cwd()/'apps_2021'))).expanduser().resolve()
+    root.mkdir(parents=True, exist_ok=True)
+    pointer = root / 'active_collect_run.json'
+    run_id = os.environ.get('RUN_ID')
+    if mode == 'collect' and not run_id and os.environ.get('APPS_NEW_RUN') != '1' and pointer.is_file():
+        run_id = json.loads(pointer.read_text())['run_id']
+    run_id = run_id or (time.strftime('%Y%m%dT%H%M%S') + '_' + uuid.uuid4().hex[:8])
+    if mode == 'collect':
+        tmp = pointer.with_suffix('.tmp')
+        tmp.write_text(json.dumps({'run_id': run_id}))
+        tmp.replace(pointer)
     import tempfile
     from contextlib import nullcontext
     # A notebook cell can launch isolated workers without a manually saved script.
@@ -301,7 +313,7 @@ elif __name__ == '__main__':
     GPU_FOLDER = gpu_folder_name()
     MODEL_FOLDER = MODEL_ID.split('/')[-1]
     OUT = ROOT / 'gpu_telemetry_pilot' / GPU_FOLDER / MODEL_FOLDER / RUN_ID
-    if not OUT.exists() and os.environ.get('RUN_ID') and not os.environ.get('GPU_FOLDER'):
+    if not OUT.exists() and os.environ.get('RUN_ID') and not os.environ.get('GPU_FOLDER') and os.environ.get('APPS_MODE') in {'regrade','replay'}:
         # Regrade/replay on another machine (e.g. WSL2 or CPU-only): reuse the run's existing GPU folder.
         existing = sorted((ROOT / 'gpu_telemetry_pilot').glob(f'*/{MODEL_FOLDER}/{RUN_ID}'))
         if len(existing) == 1:
@@ -354,8 +366,37 @@ elif __name__ == '__main__':
     # True = do NOT regenerate or re-measure: reload all_attempts.csv from the previous run
     # and only (re)grade / import official results, then rebuild sessions/summary.
     MODE = os.environ.get('APPS_MODE', 'collect').lower()
-    if MODE == 'collect' and (OUT/'all_attempts.jsonl').is_file():
-        raise FileExistsError('RUN_ID already contains attempts; use a new RUN_ID or regrade/replay mode')
+    RESUME = MODE == 'collect'
+    if RESUME and (OUT/'collect_complete.json').is_file():
+        print(f'SKIP completed model {MODEL_ID} | {RUN_ID}', flush=True)
+        raise SystemExit(0)
+
+    def atomic_frame(frame, path, jsonl=False):
+        path = Path(path)
+        tmp = path.with_name(path.name + '.tmp')
+        if jsonl:
+            frame.to_json(tmp, orient='records', lines=True, force_ascii=False, double_precision=15)
+        else:
+            frame.to_csv(tmp, index=False)
+        with tmp.open('rb') as f:
+            os.fsync(f.fileno())
+        tmp.replace(path)
+
+    def atomic_json(obj, path):
+        tmp = path.with_name(path.name + '.tmp')
+        tmp.write_text(json.dumps(obj, indent=2, default=str), encoding='utf-8')
+        with tmp.open('rb') as f:
+            os.fsync(f.fileno())
+        tmp.replace(path)
+
+    def saved_records(path):
+        if not path.is_file():
+            return []
+        # Refuse corrupted legacy checkpoints instead of silently dropping measurements.
+        if path.suffix == '.jsonl':
+            return [json.loads(line) for line in path.read_text(encoding='utf-8').splitlines() if line.strip()]
+        return pd.read_csv(path, dtype=str, keep_default_na=False).to_dict('records')
+
     if MODE not in {'collect', 'regrade', 'replay', 'preflight'}:
         raise ValueError('APPS_MODE must be collect, regrade, replay or preflight')
     IMPORT_RESULTS_ONLY = MODE in {'regrade', 'replay'}
@@ -634,7 +675,7 @@ elif __name__ == '__main__':
     tasks = tasks[tasks['complexity'].isin(COMPLEXITY_LEVELS)].sort_values(['complexity','task_id'])
     manifest_override=os.environ.get('APPS_TASK_MANIFEST')
     manifest_source=Path(manifest_override).expanduser().resolve() if manifest_override else None
-    if IMPORT_RESULTS_ONLY:
+    if IMPORT_RESULTS_ONLY or (RESUME and (OUT/'task_manifest.csv').is_file()):
         saved_manifest=OUT/'task_manifest.csv'
         if saved_manifest.is_file():
             manifest_source=saved_manifest
@@ -673,6 +714,33 @@ elif __name__ == '__main__':
     tasks[['task_id','complexity','complexity_level','native_difficulty','topic','problem_type','reference_available','source_url','task_sha256']].to_csv(OUT / 'task_manifest.csv', index=False)
     print(tasks.groupby('complexity_level').size())
     print('APPS tasks:', len(tasks))
+    # Reject changed experiment settings for checkpoints created by this version.
+    settings = {k:v for k,v in globals().copy().items() if k.isupper() and k.startswith(('MI_', 'CE_', 'CIRCUIT_', 'PROBE_', 'SAE_', 'DAME_', 'GRADING_')) and k != 'CE_PROFILE_ID' and isinstance(v,(str,int,float,bool,list,tuple,type(None)))}
+    settings.update(model=MODEL_ID, revision=MODEL_REVISION, dataset=DATASET_SHA256,
+                    manifest=tasks['task_sha256'].tolist(), gpu=GPU_FOLDER,
+                    max_new_tokens=MAX_NEW_TOKENS, seed=SEED, greedy_strict=GREEDY_STRICT,
+                    code_extraction=CODE_EXTRACTION, pass_policy=PASS_AT_1_POLICY,
+                    torch=str(torch.__version__), cuda=str(torch.version.cuda), transformers=str(transformers.__version__))
+    settings = json.loads(json.dumps(settings, default=str))
+    config_path=OUT/'resume_config.json'
+    if RESUME:
+        if config_path.exists() and json.loads(config_path.read_text()) != settings:
+            raise ValueError('Resume configuration changed; restore original settings or use APPS_NEW_RUN=1.')
+        if not config_path.exists():
+            if (OUT/'all_attempts.jsonl').exists():
+                print('Adopting legacy checkpoint: verify original hardware, dependencies and settings manually.', flush=True)
+            atomic_json(settings, config_path)
+        profiles = {str(x.get('component_energy_profile_dir')) for x in saved_records(OUT/'diagnostics_checkpoint.jsonl') if x.get('component_energy_profile_dir')}
+        if len(profiles)==1:
+            CE_PROFILE_ID=Path(next(iter(profiles))).name
+        elif len(profiles)>1:
+            raise ValueError('Multiple legacy component profiles; reconcile before resuming.')
+        profile_pointer=OUT/'resume_component_profile.json'
+        if profile_pointer.exists():
+            CE_PROFILE_ID=json.loads(profile_pointer.read_text())['profile_id']
+        else:
+            atomic_json({'profile_id':CE_PROFILE_ID}, profile_pointer)
+
 
     # ==================== MODEL LOAD =============================
     torch.manual_seed(SEED)
@@ -1323,10 +1391,33 @@ elif __name__ == '__main__':
     # ===================== EXPERIMENT LOOP =========================
     # The inference-only run is a separate diagnostic run, NOT an additive part of the
     # workflow energy. One measured workflow run per task (one-pass Pass@1).
+    def validate_saved_attempts(rows):
+        seen = set()
+        allowed = set(tasks['task_id'].astype(str))
+        for row in rows:
+            tid = str(row['task_id'])
+            if (tid in seen or tid not in allowed or row.get('run_id') != RUN_ID
+                    or row.get('model') != MODEL_ID or row.get('schema_version') != SCHEMA_VERSION
+                    or row.get('prompt_format') != PROMPT_FORMAT or row.get('code_extraction_policy') != CODE_EXTRACTION
+                    or row.get('attempt') != 1 or row.get('repetition') != 1
+                    or code_hash(row['code']) != row['code_sha256']):
+                raise ValueError(f'Invalid or mismatched checkpoint task {tid}')
+            revision = row.get('model_revision')
+            if revision and revision != getattr(model.config, '_commit_hash', None):
+                raise ValueError('Model revision changed; pin MODEL_REVISION to the original commit.')
+            for field in ('official_pass','pass_at_1','correctness_unknown','scoring_policy','pass_at_1_percent_task'):
+                row.pop(field, None)
+            seen.add(tid)
+        return seen
+
     def run_attempts():
-        rows = []
+        rows = saved_records(OUT/'all_attempts.jsonl') if RESUME else []
+        done = validate_saved_attempts(rows)
+        print(f'RESUME GENERATION: {len(done)}/{len(tasks)} saved', flush=True)
         for rep in range(1, REPETITIONS + 1):
             for index, task in enumerate(tasks.to_dict('records'), 1):
+                if str(task['task_id']) in done:
+                    continue
                 prompt = task['prompt']  # problem description only
                 for attempt in range(1, MAX_ATTEMPTS + 1):
                     batch = tokenize_prompt(prompt)
@@ -1398,9 +1489,11 @@ elif __name__ == '__main__':
                           f"inference={row['inference_only_energy_wh']:.5f}Wh "
                           f"workflow={row['workflow_energy_wh']:.5f}Wh", task['complexity_level'])
                     snapshot = pd.DataFrame(rows)  # save after every attempt
-                    snapshot.to_csv(OUT / 'all_attempts.csv', index=False)
+                    atomic_frame(snapshot, OUT/'all_attempts.jsonl', jsonl=True)
+                    atomic_frame(snapshot, OUT/'all_attempts.csv')
                     save_level_records(snapshot, 'all_attempts.csv')
-                    snapshot.to_json(OUT / 'all_attempts.jsonl', orient='records', lines=True, force_ascii=False)
+        order = {str(t):i for i,t in enumerate(tasks['task_id'])}
+        rows.sort(key=lambda x:order[str(x['task_id'])])
         return pd.DataFrame(rows)
 
 
@@ -1578,6 +1671,7 @@ if __name__ == '__main__':
             ('stdin', {'task_id':'preflight_stdin','input_output':{'inputs':['2 3\n','-1 1\n'],'outputs':['5\n','0\n']},'tests':[None,None]}, 'a,b=map(int,input().split())\nprint(a+b)', 'print(42)'),
             ('main_guard', {'task_id':'preflight_main_guard','input_output':{'inputs':['2 3\n'],'outputs':['5\n']},'tests':[None]}, 'def main():\n    a,b=map(int,input().split())\n    print(a+b)\nif __name__ == "__main__":\n    main()', 'def main():\n    print(42)\nif __name__ == "__main__":\n    main()'),
         ]
+        previous_refs = {x['task_id']:x for x in saved_records(OUT/'grader_preflight.csv') if x.get('role')=='reference'} if RESUME else {}
         reference_rows=[]
         for label,task,good,bad in checks:
             for role,code,want in [('positive',good,True),('negative',bad,False)]:
@@ -1587,20 +1681,23 @@ if __name__ == '__main__':
         if ready:
             for task in tasks.to_dict('records'):
                 tid=str(task['task_id'])
-                if task['reference_available']:
+                if tid in previous_refs:
+                    old=previous_refs[tid]
+                    result=(parse_pass(old['status']),old['error_type'],'reference',old['details'])
+                elif task['reference_available']:
                     result=run_apps_tests(task['canonical_solution'],task,role='reference')
                 else:
                     result=(None,'MISSING_REFERENCE','reference','Released APPS input/output tests will be used without canonical validation.')
                 REFERENCE_VALIDATION_CACHE[tid]=result
                 reference_rows.append(dict(task_id=tid,role='reference',status=result[0],expected=True,error_type=result[1],details=result[3],complexity_level=task['complexity_level']))
                 if len(REFERENCE_VALIDATION_CACHE)%25==0:
-                    pd.DataFrame(reference_rows).to_csv(OUT/'grader_preflight.csv',index=False)
+                    atomic_frame(pd.DataFrame(reference_rows), OUT/'grader_preflight.csv')
                     print(f'Reference validation: {len(REFERENCE_VALIDATION_CACHE)}/{len(tasks)}',flush=True)
             valid=sum(r[0] is True for r in REFERENCE_VALIDATION_CACHE.values())
             no_ref=sum(r[1]=='MISSING_REFERENCE' for r in REFERENCE_VALIDATION_CACHE.values())
             ready=(valid+no_ref)>0
             print(f'Validated references: {valid}/{len(tasks)}; missing references: {no_ref}; failed references remain UNKNOWN.',flush=True)
-        pd.DataFrame(reference_rows).to_csv(OUT/'grader_preflight.csv',index=False)
+        atomic_frame(pd.DataFrame(reference_rows), OUT/'grader_preflight.csv')
         print('APPS grader preflight (function/class/stdin/main guard):',ready,flush=True)
         return ready
 
@@ -1611,6 +1708,23 @@ if __name__ == '__main__':
         print('WARNING: locally executing generated AND reference code without a security sandbox.')
         tasks_by_id = {str(t['task_id']): t for t in tasks.to_dict('records')}
         outputs = []
+        prior = saved_records(OFFICIAL_RESULTS_CSV) if RESUME else []
+        saved = {}
+        for old in prior:
+            key=(old['task_id'],old['code_sha256'])
+            if key in saved: raise ValueError('Duplicate saved grade')
+            for field in ('official_pass','raw_pass','reference_tests_pass','reference_available','sanitized_changed_code'):
+                if field in old: old[field]=parse_pass(old[field])
+            for field in ('complexity','tests_expected'):
+                if field in old: old[field]=int(old[field])
+            for field in ('pass_at_1','pass_at_1_percent_task','correctness_unknown','scoring_policy'):
+                old.pop(field,None)
+            saved[key]=old
+        expected=set(zip(attempt_rows.task_id.astype(str),attempt_rows.code_sha256))
+        if not set(saved)<=expected: raise ValueError('Saved grades do not match generated candidates')
+        # Retain all existing grades in the checkpoint even if tasks are visited out of order.
+        outputs=list(saved.values())
+        print(f'RESUME GRADING: {len(outputs)}/{len(attempt_rows)} saved',flush=True)
         for row in attempt_rows.to_dict('records'):
             task_id = str(row['task_id'])
             task = tasks_by_id[task_id]
@@ -1619,6 +1733,8 @@ if __name__ == '__main__':
             if sha != str(row['code_sha256']).lower():
                 raise ValueError(f'Code hash mismatch for {task_id}')
 
+            if (task_id,sha) in saved:
+                continue
             ref_pass, ref_diag = None, ''
             if VALIDATE_REFERENCE_TESTS and task['reference_available']:
                 if task_id not in REFERENCE_VALIDATION_CACHE:
@@ -1656,7 +1772,7 @@ if __name__ == '__main__':
                       f'({final[1]}, {final[2]}); running Pass@1={rate} '
                       f'({correct}/{len(seen)} scored; {known} known; {len(seen)-known} unknown not graded)', level)
             # Keep diagnostics even if testing is interrupted after this task.
-            pd.DataFrame(outputs).to_csv(OFFICIAL_RESULTS_CSV, index=False)
+            atomic_frame(pd.DataFrame(outputs), OFFICIAL_RESULTS_CSV)
             save_level_records(pd.DataFrame(outputs), 'official_test_results.csv')
         result_table = pd.DataFrame(outputs)
         print('Saved APPS test results:', OFFICIAL_RESULTS_CSV.resolve())
@@ -2976,8 +3092,13 @@ if __name__ == '__main__':
         for name, enabled, fn in steps:
             if not enabled:
                 status[f'{name}_status'] = 'disabled'; continue
+            stage=OUT/f'resume_v7_{name}.json'
+            if RESUME and stage.is_file():
+                status.update(json.loads(stage.read_text())); continue
             try:
-                status.update(fn(attempt_rows) or {})
+                result=fn(attempt_rows) or {}
+                status.update(result)
+                if RESUME: atomic_json(result,stage)
             except Exception as exc:
                 status[f'{name}_status'] = f'{type(exc).__name__}: {exc}'
                 log_event(f'v7 {name} analysis failed: {exc}', 'MI_ERROR')
@@ -3265,6 +3386,19 @@ if __name__ == '__main__':
         lookup = {str(t['task_id']): t for t in tasks.to_dict('records')}
         reference_cache = {}
         rows = []
+        prior = saved_records(OUT/'diagnostics_checkpoint.jsonl') if RESUME else []
+        validate_saved_attempts(prior)
+        saved = {str(x['task_id']):x for x in prior}
+        expected = {str(x['task_id']):x for x in attempt_rows.to_dict('records')}
+        for tid, old in saved.items():
+            if tid not in expected or any(old.get(k)!=expected[tid].get(k) for k in ('code_sha256','prompt_token_ids','generated_token_ids')):
+                raise ValueError(f'Diagnostics checkpoint mismatch: {tid}')
+            for k,v in old.items():
+                if k.endswith('_file') and isinstance(v,str) and not Path(v).is_file():
+                    raise FileNotFoundError(f'Checkpoint artifact missing: {v}')
+        # Preserve all saved rows even when resuming a non-prefix checkpoint.
+        completed=dict(saved)
+        print(f'RESUME DIAGNOSTICS: {len(saved)}/{len(attempt_rows)} saved',flush=True)
         # In import mode, old runs without exact IDs still support Radon.
         can_replay = ENABLE_UNCERTAINTY and {'prompt_token_ids', 'generated_token_ids'}.issubset(attempt_rows.columns)
         if can_replay and model is None:
@@ -3276,6 +3410,8 @@ if __name__ == '__main__':
                 raise ValueError(f'Replay model revision mismatch: original={old}, loaded={current}. Set MODEL_REVISION to original SHA.')
         for task_index, row in enumerate(attempt_rows.to_dict('records')):
             tid = str(row['task_id'])
+            if tid in saved:
+                rows.append(saved[tid]); continue
             if tid not in reference_cache:
                 reference_cache[tid] = structure_metrics(str(lookup[tid]['canonical_solution']), 'reference')
                 if not lookup[tid]['reference_available']:
@@ -3319,7 +3455,8 @@ if __name__ == '__main__':
                       f'uncertainty={row["uncertainty_status"]}', row['complexity_level'])
             rows.append(row)
             # Checkpoint separately; preserve original measurements if interrupted.
-            pd.DataFrame(rows).to_json(OUT / 'diagnostics_checkpoint.jsonl', orient='records', lines=True, force_ascii=False)
+            completed[tid]=row
+            atomic_frame(pd.DataFrame(list(completed.values())), OUT/'diagnostics_checkpoint.jsonl', jsonl=True)
         return pd.DataFrame(rows)
 
 
@@ -3358,8 +3495,10 @@ if __name__ == '__main__':
             ce_folder=OUT/'component_energy'/CE_PROFILE_ID
             for suffix, filename in [('summary','component_energy_all.csv'),('raw','component_energy_raw_all.csv'),
                                      ('layer_bypass','component_energy_bypass_all.csv')]:
-                sources=sorted(ce_folder.glob(f'*_{suffix}.csv'))
+                field={'summary':'component_energy_summary_file','raw':'component_energy_raw_file','layer_bypass':'component_energy_bypass_file'}[suffix]
+                sources=sorted({Path(x) for x in attempts.get(field,[]) if isinstance(x,str) and Path(x).is_file()})
                 if sources:
+                    ce_folder.mkdir(parents=True, exist_ok=True)
                     pd.concat([pd.read_csv(x) for x in sources],ignore_index=True).to_csv(ce_folder/filename,index=False)
         # v7: circuit faithfulness -> probe deconfounding -> SAEs (teacher-forced, after all energy measurement).
         V7_STATUS = run_v7_analyses(attempts)
@@ -3390,7 +3529,7 @@ if __name__ == '__main__':
                     pass
     attempts.to_csv(OUT / 'all_attempts.csv', index=False)
     save_level_records(attempts, 'all_attempts.csv')
-    attempts.to_json(OUT / 'all_attempts.jsonl', orient='records', lines=True, force_ascii=False)
+    atomic_frame(attempts, OUT/'all_attempts.jsonl', jsonl=True)
 
     # Local APPS test grading; runs AFTER all generation, never used for retries.
     local_official = None if MODE == 'replay' else grade_official_locally(attempts)
@@ -3440,7 +3579,7 @@ if __name__ == '__main__':
         grading_log = grading_log.drop(columns=['pass_at_1', 'pass_at_1_percent_task', 'correctness_unknown', 'scoring_policy'], errors='ignore')
         scoring = attempts[['task_id', 'code_sha256', 'pass_at_1', 'pass_at_1_percent_task', 'correctness_unknown', 'scoring_policy']]
         grading_log = grading_log.merge(scoring, on=['task_id', 'code_sha256'], how='inner', validate='one_to_one')
-        grading_log.to_csv(OFFICIAL_RESULTS_CSV, index=False)
+        atomic_frame(grading_log, OFFICIAL_RESULTS_CSV)
         save_level_records(grading_log, 'official_test_results.csv')
     if not official.empty:
         used = set(zip(attempts['task_id'], attempts['code_sha256']))
@@ -3449,7 +3588,7 @@ if __name__ == '__main__':
               f'{stale} official rows refer to code not produced in this run.')
     attempts.to_csv(OUT / 'all_attempts.csv', index=False)
     save_level_records(attempts, 'all_attempts.csv')
-    attempts.to_json(OUT / 'all_attempts.jsonl', orient='records', lines=True, force_ascii=False)
+    atomic_frame(attempts, OUT/'all_attempts.jsonl', jsonl=True)
 
 
     # ===================== SESSION TOTALS ==========================
@@ -3601,7 +3740,7 @@ if __name__ == '__main__':
     sessions.to_csv(OUT / 'session_results.csv', index=False)
     predictions.to_csv(OUT / 'task_predictions.csv', index=False)
     attempts.to_csv(OUT / 'all_attempts.csv', index=False)
-    attempts.to_json(OUT / 'all_attempts.jsonl', orient='records', lines=True, force_ascii=False)
+    atomic_frame(attempts, OUT/'all_attempts.jsonl', jsonl=True)
     save_level_records(sessions, 'session_results.csv')
     save_level_records(attempts, 'all_attempts.csv')
 
@@ -3793,3 +3932,5 @@ if __name__ == '__main__':
         print(f'  strict             : {pct(summary["pass_at_1_strict_percent"])}')
         if not all_evaluated:
             print('  See ungraded_tasks.csv for why each ungraded task could not be scored.')
+    if RESUME:
+        atomic_json({"run_id":RUN_ID,"model":MODEL_ID,"tasks":len(tasks)}, OUT/"collect_complete.json")
