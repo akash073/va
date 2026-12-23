@@ -3,16 +3,11 @@
 # Component profiling defaults to first task per model; use COMPONENT_ENERGY_LAYERS=sample for pilots.
 # Edit this array to add or remove models. Each runs in a fresh process.
 MODEL_IDS = [
-    # 1B-2B
+    # Small models (~1.5B parameters)
     "Qwen/Qwen2.5-Coder-1.5B-Instruct",
     "deepseek-ai/deepseek-coder-1.3b-instruct",
     "infly/OpenCoder-1.5B-Instruct",
     "01-ai/Yi-Coder-1.5B-Chat",
-
-    # # ~3B
-    # "Qwen/Qwen2.5-Coder-3B-Instruct",
-    # "stabilityai/stable-code-instruct-3b",
-    # "ibm-granite/granite-3b-code-instruct-128k",
 ]
 # ================= EXPERIMENT CONFIGURATION =================
 import os
@@ -30,7 +25,7 @@ os.environ["MI_PROBES"] = "1"
 os.environ["COMPONENT_ENERGY"] = "1"
 os.environ["COMPONENT_ENERGY_TASK_LIMIT"] = "0"
 os.environ["COMPONENT_ENERGY_LAYERS"] = "all"
-os.environ["COMPONENT_ENERGY_REPEATS"] = "3"
+os.environ["COMPONENT_ENERGY_REPEATS"] = "1"
 
 # ============================================================
 
