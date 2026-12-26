@@ -11,14 +11,14 @@ MODEL_IDS = [
 ]
 # ================= EXPERIMENT CONFIGURATION =================
 import os
-os.environ["APPS_TASKS"] = "0"  # Full dataset: 5,000 tasks
+os.environ["APPS_TASKS"] = "999"  # First 333 tasks per complexity level
 os.environ["APPS_MODE"] = "collect"
 
 # Mechanistic interpretability
 os.environ["MI_ABLATION"] = "1"
-os.environ["MI_ABLATION_TASK_LIMIT"] = "5000"
+os.environ["MI_ABLATION_TASK_LIMIT"] = "999"
 os.environ["MI_CIRCUIT"] = "1"
-os.environ["CIRCUIT_TASK_LIMIT"] = "5000"
+os.environ["CIRCUIT_TASK_LIMIT"] = "999"
 os.environ["MI_PROBES"] = "1"
 
 # Component energy analysis
@@ -205,7 +205,7 @@ elif __name__ == '__main__' and os.environ.get('APPS_MODEL_WORKER') != '1':
     import json
     root = Path(os.environ.get('APPS_ROOT', str(Path.cwd()/'apps_2021'))).expanduser().resolve()
     root.mkdir(parents=True, exist_ok=True)
-    pointer = root / 'active_collect_run.json'
+    pointer = root / 'active_collect_run_first999.json'
     run_id = os.environ.get('RUN_ID')
     if mode == 'collect' and not run_id and os.environ.get('APPS_NEW_RUN') != '1' and pointer.is_file():
         run_id = json.loads(pointer.read_text())['run_id']
@@ -696,13 +696,17 @@ elif __name__ == '__main__':
     else:
         if sum(SAMPLE_COUNTS.values()) != MAX_TASKS:
             raise ValueError(f'SAMPLE_COUNTS sums to {sum(SAMPLE_COUNTS.values())}, not MAX_TASKS={MAX_TASKS}')
-        groups = [tasks[tasks['complexity'] == level].sample(n=SAMPLE_COUNTS[level], random_state=SEED)
-                  for level in COMPLEXITY_LEVELS]
-        tasks = pd.concat(groups).sort_values(['complexity', 'task_id'])
+        # Deterministic first tasks within each difficulty, ordered by numeric problem ID.
+        groups = [tasks[tasks['complexity'] == level]
+                  .sort_values('task_id', key=lambda ids: ids.map(int))
+                  .head(SAMPLE_COUNTS[level]) for level in COMPLEXITY_LEVELS]
+        tasks = pd.concat(groups, ignore_index=True)
         assert len(tasks) == MAX_TASKS
     tasks = tasks.reset_index(drop=True)
     if tasks.empty:
         raise ValueError('No tasks selected; check COMPLEXITY_LEVELS and MAX_TASKS')
+    if MAX_TASKS == 999 and tasks.groupby('complexity').size().to_dict() != {1:333, 2:333, 3:333}:
+        raise ValueError('Expected exactly 333 tasks per complexity level for the 999-task experiment.')
     save_complexity_distribution(tasks, 'selected_complexity_summary.csv')
     benchmark_status = 'APPS_2021_test'
     benchmark_source = DATASET_URL
