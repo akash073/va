@@ -681,6 +681,8 @@ elif __name__ == '__main__':  # skipped when multiprocessing re-imports this fil
     # ==================== MODEL LOAD =============================
     torch.manual_seed(SEED)
     device = 'cuda' if torch.cuda.is_available() else 'cpu'
+    # Initialize before component-energy profiling.
+    gpu_name = torch.cuda.get_device_name(0) if device == 'cuda' else None
     dtype = torch.float16 if device == 'cuda' else torch.float32
     tokenizer = model = None
     model_info={}
