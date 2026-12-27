@@ -1,8 +1,9 @@
 # Component energy extension (original codeeval_v8.1_mi schema preserved).
 # Run as a .py script. Existing collection/replay modes and all seven models remain.
-# Quick pilot (PowerShell): $env:COMPONENT_ENERGY_LAYERS='sample'
-#   $env:COMPONENT_ENERGY_TASK_LIMIT='1'; $env:COMPONENT_ENERGY_REPEATS='3'
-# Default: first task per model, all layers, prefill/replay, 3 repeats, true layer bypass.
+# SAFE DEFAULTS (v8.1 safe): every value below is a DEFAULT; a PowerShell $env:NAME='value' set before
+# running now wins (e.g. $env:CODEEVAL_MODE='replay'). Expensive analyses run only on a stratified subset
+# (SUBSET_RANK: Beginner/Intermediate/Advanced interleaved in proportion, seeded), never on "the first N"
+# tasks, which would all be Beginner. Component energy has a per-task time budget and prints progress.
 # Full data: set COMPONENT_ENERGY_TASK_LIMIT=0 (all tasks); expensive.
 # COMPONENT_ENERGY=0 restores original behavior. COMPONENT_ENERGY_PROJECTIONS=1 adds nested projections.
 # Only real NVML counter deltas are reported; unfused per-head energy and cached decode component energy
@@ -18,25 +19,30 @@ MODEL_IDS = [
 
 # ============= FULL DATASET CONFIGURATION =============
 import os
-os.environ["CODEEVAL_TASKS"] = "602"
-os.environ["CODEEVAL_MODE"] = "collect"
+# setdefault: a value set in PowerShell ($env:NAME='...') before running takes priority over these.
+_d = os.environ.setdefault
+_d("CODEEVAL_TASKS", "602")
+_d("CODEEVAL_MODE", "collect")
 
-# Mechanistic interpretability
-os.environ["MI_ABLATION"] = "1"
-os.environ["MI_LAYER_ABLATION"] = "1"
-os.environ["MI_ABLATION_TASK_LIMIT"] = "602"
-os.environ["MI_ATTENTION"] = "1"
-os.environ["MI_CIRCUIT"] = "1"
-os.environ["CIRCUIT_TASK_LIMIT"] = "602"
-os.environ["MI_PROBES"] = "1"
+# Mechanistic interpretability (cheap per task: run on all tasks)
+_d("MI_ABLATION", "1")
+_d("MI_LAYER_ABLATION", "1")
+_d("MI_ABLATION_TASK_LIMIT", "602")
+_d("MI_ATTENTION", "1")
+# Expensive analyses: stratified subset only
+_d("MI_CIRCUIT", "1")
+_d("CIRCUIT_TASK_LIMIT", "30")        # hundreds of patched forward passes per task
+_d("MI_PROBES", "1")
+_d("PROBE_TASK_LIMIT", "100")         # probes fit ~40 logistic regressions per layer and label
 
-# Component energy analysis
-os.environ["COMPONENT_ENERGY"] = "1"
-os.environ["COMPONENT_ENERGY_TASK_LIMIT"] = "0"
-os.environ["COMPONENT_ENERGY_LAYERS"] = "all"
-os.environ["COMPONENT_ENERGY_REPEATS"] = "1"
-os.environ["COMPONENT_ENERGY_PROJECTIONS"] = "1"
-os.environ["COMPONENT_ENERGY_BYPASS"] = "1"
+# Component energy analysis (stratified subset, sampled layers, time budget per task)
+_d("COMPONENT_ENERGY", "1")
+_d("COMPONENT_ENERGY_TASK_LIMIT", "20")             # 0 = every task (days of GPU time)
+_d("COMPONENT_ENERGY_LAYERS", "sample")             # first, middle, last layer; 'all' = every layer
+_d("COMPONENT_ENERGY_REPEATS", "3")                 # 3 repeats give a spread (CV) per component
+_d("COMPONENT_ENERGY_PROJECTIONS", "0")
+_d("COMPONENT_ENERGY_BYPASS", "1")
+_d("COMPONENT_ENERGY_TASK_BUDGET_SECONDS", "900")   # stop profiling a task after 15 min; 0 = no limit
 
 # ======================================================
 
@@ -444,9 +450,18 @@ elif __name__ == '__main__':  # skipped when multiprocessing re-imports this fil
     CE_PROJECTIONS = os.environ.get('COMPONENT_ENERGY_PROJECTIONS','0') == '1'
     CE_BYPASS = os.environ.get('COMPONENT_ENERGY_BYPASS','1') == '1'
     CE_PROFILE_ID = time.strftime('%Y%m%dT%H%M%S')+'_'+uuid.uuid4().hex[:8]
+    # Wall-clock budget per task for component profiling; components left when it runs out are recorded
+    # with status 'time_budget_exceeded' (never measured, never estimated). 0 = no limit.
+    CE_TASK_BUDGET_SECONDS = float(os.environ.get('COMPONENT_ENERGY_TASK_BUDGET_SECONDS', '900'))
+    CE_PROGRESS_EVERY = int(os.environ.get('COMPONENT_ENERGY_PROGRESS_EVERY', '10'))  # progress line every N components
     if CE_ENABLED and (CE_TASK_LIMIT<0 or CE_REPEATS<1 or not (0<CE_MIN_SECONDS<=CE_MAX_SECONDS)
-                      or CE_MAX_TOKENS<1 or not CE_PHASES or not set(CE_PHASES)<={'prefill','replay'}):
+                      or CE_MAX_TOKENS<1 or not CE_PHASES or not set(CE_PHASES)<={'prefill','replay'}
+                      or CE_TASK_BUDGET_SECONDS<0 or CE_PROGRESS_EVERY<1):
         raise ValueError('Invalid COMPONENT_ENERGY profiling settings')
+    # Probes use at most this many tasks (stratified subset, see SUBSET_RANK); 0 = every task.
+    PROBE_TASK_LIMIT = int(os.environ.get('PROBE_TASK_LIMIT', '100'))
+    if PROBE_TASK_LIMIT < 0:
+        raise ValueError('PROBE_TASK_LIMIT must be >= 0')
 
     # ---- v7: circuit sufficiency / completeness (all teacher-forced, after energy measurement) ----
     # Counterfactual input: the problem statement inside the prompt is masked (or shuffled) at the same
@@ -674,7 +689,19 @@ elif __name__ == '__main__':  # skipped when multiprocessing re-imports this fil
     save_complexity_distribution(tasks, 'selected_complexity_summary.csv')
     benchmark_status = 'CodeEval_2025_v1.0.0'
     benchmark_source = DATASET_URL
-    tasks[['task_id','complexity','complexity_level','topic','problem_type']].to_csv(OUT / 'task_manifest.csv', index=False)
+    # Stratified, seeded order for the expensive analyses (circuits, probes, component energy, ablations).
+    # Tasks are sorted by complexity, so "the first N" would all be Beginner. Here each level is shuffled
+    # (seeded) and the levels are interleaved in proportion to their size, so any prefix of SUBSET_RANK
+    # keeps the Beginner/Intermediate/Advanced mix. Depends only on the task IDs and SEED: identical on
+    # every GPU and in replay/regrade.
+    _rng_subset = np.random.default_rng(SEED + 7)
+    _keys = []
+    for _lvl, _g in tasks.groupby('complexity', sort=True):
+        _ids = _rng_subset.permutation(np.sort(_g['task_id'].astype(str).to_numpy()))
+        _keys += [((j + 0.5) / len(_ids), int(_lvl), str(t)) for j, t in enumerate(_ids)]
+    SUBSET_RANK = {t: i for i, (_, _, t) in enumerate(sorted(_keys))}
+    tasks['subset_rank'] = tasks['task_id'].astype(str).map(SUBSET_RANK).astype(int)
+    tasks[['task_id','complexity','complexity_level','topic','problem_type','subset_rank']].to_csv(OUT / 'task_manifest.csv', index=False)
     print(tasks.groupby('complexity_level').size())
     print('CodeEval tasks:', len(tasks))
 
@@ -2337,7 +2364,11 @@ if __name__ == '__main__':
         sizes = sorted({N} | {max(1, min(N, int(round(p*N)))) for p in CIRCUIT_PROPORTIONS})
         lookup = {str(t['task_id']): t for t in tasks.to_dict('records')}
         prepared, score_rows, status_rows = [], [], []
-        for ti, row in enumerate(attempt_rows.to_dict('records')):
+        # Stratified subset: tasks in SUBSET_RANK order; ti = the task's rank (also seeds its corruption/random circuits).
+        ranked_rows = sorted(attempt_rows.to_dict('records'),
+                             key=lambda r: SUBSET_RANK.get(str(r['task_id']), len(SUBSET_RANK)))
+        for row in ranked_rows:
+            ti = SUBSET_RANK.get(str(row['task_id']), len(SUBSET_RANK))
             if ti >= CIRCUIT_TASK_LIMIT:
                 break
             tid = str(row['task_id'])
@@ -2542,7 +2573,11 @@ if __name__ == '__main__':
         from sklearn.feature_extraction import FeatureHasher
         folder = OUT/'probes'; folder.mkdir(exist_ok=True)
         parts = []
-        for row in attempt_rows.to_dict('records'):
+        probe_rows = sorted(attempt_rows.to_dict('records'),
+                            key=lambda r: SUBSET_RANK.get(str(r['task_id']), len(SUBSET_RANK)))
+        if PROBE_TASK_LIMIT > 0:
+            probe_rows = probe_rows[:PROBE_TASK_LIMIT]   # stratified subset (Beginner/Intermediate/Advanced mix)
+        for row in probe_rows:
             pf, tf = row.get('mi_probe_acts_file'), row.get('mi_tokens_file')
             if not isinstance(pf, str) or not Path(pf).is_file() or not isinstance(tf, str) or not Path(tf).is_file():
                 continue
@@ -2956,6 +2991,9 @@ if __name__ == '__main__':
             return {'component_energy_status': 'disabled_or_non_cuda'}
         if CE_TASK_LIMIT > 0 and task_index >= CE_TASK_LIMIT:
             return {'component_energy_status': 'outside_task_limit'}
+        ce_t0 = time.perf_counter()
+        def over_budget():
+            return CE_TASK_BUDGET_SECONDS > 0 and time.perf_counter() - ce_t0 > CE_TASK_BUDGET_SECONDS
         p, g = row.get('prompt_token_ids'), row.get('generated_token_ids')
         if not isinstance(p, (list, tuple, np.ndarray)) or not isinstance(g, (list, tuple, np.ndarray)):
             return {'component_energy_status': 'missing_token_ids'}
@@ -3132,8 +3170,15 @@ if __name__ == '__main__':
                 idle_w=idle_sample()
                 # Reverse order on alternating tasks to reduce fixed temperature/order bias.
                 if task_index%2: targets.reverse()
-                for li,label,mod,group in targets:
+                log_event(f'COMPONENT ENERGY task={row["task_id"]} phase={phase} tokens={len(seq)} '
+                          f'components={len(targets)} repeats={CE_REPEATS}')
+                for ci,(li,label,mod,group) in enumerate(targets,1):
                     meta={**meta0,'layer':li,'component':label,'accounting_group':group}
+                    if over_budget():
+                        summary.append({**meta,'status':'time_budget_exceeded'}); continue
+                    if ci % CE_PROGRESS_EVERY == 0 or ci == len(targets):
+                        log_event(f'  component {ci}/{len(targets)} phase={phase} '
+                                  f'elapsed={time.perf_counter()-ce_t0:.0f}s')
                     args_kwargs=captured.get((li,label))
                     if args_kwargs is None:
                         summary.append({**meta,'status':'not_called'}); continue
@@ -3158,6 +3203,9 @@ if __name__ == '__main__':
                                   'accounting_group':'paired_full_forward_intervention'}
                         if fmt=='unsupported' or fmt is None:
                             intervention.append({**pairmeta,'status':'unsupported_layer_output_format'}); continue
+                        if over_budget():
+                            intervention.append({**pairmeta,'status':'time_budget_exceeded'}); continue
+                        log_event(f'  layer bypass layer={li} elapsed={time.perf_counter()-ce_t0:.0f}s')
                         original=layer.forward; had_local='forward' in layer.__dict__
                         def bypass(*args,**kwargs):
                             x=args[0] if args else kwargs.get('hidden_states')
@@ -3233,8 +3281,13 @@ if __name__ == '__main__':
             current = getattr(model.config,'_commit_hash',None)
             if old and (current is None or old != {str(current)}):
                 raise ValueError(f'Replay model revision mismatch: original={old}, loaded={current}. Set MODEL_REVISION to original SHA.')
-        for task_index, row in enumerate(attempt_rows.to_dict('records')):
+        total_rows = len(attempt_rows); diag_t0 = time.perf_counter()
+        for position, row in enumerate(attempt_rows.to_dict('records')):
             tid = str(row['task_id'])
+            # Limits (ablation, component energy) use the stratified rank, not the position in the sorted list.
+            task_index = SUBSET_RANK.get(tid, position)
+            log_event(f'DIAGNOSTICS START [{position+1}/{total_rows}] task={tid} subset_rank={task_index} '
+                      f'elapsed={(time.perf_counter()-diag_t0)/60:.1f} min')
             if tid not in reference_cache:
                 reference_cache[tid] = structure_metrics(str(lookup[tid]['canonical_solution']), 'reference')
             row.update(reference_cache[tid])
@@ -3619,6 +3672,9 @@ if __name__ == '__main__':
         'phases':list(CE_PHASES),'repeats':CE_REPEATS,'min_seconds':CE_MIN_SECONDS,
         'max_seconds':CE_MAX_SECONDS,'max_tokens':CE_MAX_TOKENS,'projections':CE_PROJECTIONS,
         'actual_layer_bypass':CE_BYPASS,
+        'task_budget_seconds':CE_TASK_BUDGET_SECONDS,
+        'task_selection':'stratified SUBSET_RANK prefix (task_manifest.csv column subset_rank), not the first N sorted tasks',
+        'probe_task_limit':PROBE_TASK_LIMIT, 'circuit_task_limit':CIRCUIT_TASK_LIMIT,
         'scope':'repeated isolated component calls on captured fixed inputs; no-cache; separate from generation',
         'meter':'NVML whole-device total energy counter; unresolved windows remain missing',
         'head_energy':'not measured; fused attention is profiled at module level',
