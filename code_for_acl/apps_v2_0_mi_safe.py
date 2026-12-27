@@ -39,6 +39,16 @@ _d("COMPONENT_ENERGY_PROJECTIONS", "0")
 _d("COMPONENT_ENERGY_BYPASS", "1")
 _d("COMPONENT_ENERGY_MAX_TOKENS", "4096")           # APPS prompt+answer is often >1024 tokens; 1024 skipped most replays
 _d("COMPONENT_ENERGY_TASK_BUDGET_SECONDS", "900")   # stop profiling a task after 15 min; 0 = no limit
+
+# Low-VRAM mode for 6 GB GPUs (export APPS_LOW_VRAM=1). The model stays in fp16 and every number is computed
+# exactly as on a large GPU; only WHERE intermediate tensors are kept changes:
+#   * circuit activation caches are held in CPU RAM and copied back bit-for-bit when patched (slower, identical);
+#   * the fp32 attention fallback is off (fp32 weights alone need 5.4-7.1 GiB); affected tasks have no attention data;
+#   * the CUDA allocator uses expandable segments to reduce fragmentation (does not change results).
+if os.environ.get("APPS_LOW_VRAM", "0") == "1":
+    _d("CIRCUIT_CACHE_DEVICE", "cpu")
+    _d("MI_ATTENTION_FP32_FALLBACK", "0")
+    _d("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 # ============================================================
 
 
@@ -543,6 +553,12 @@ elif __name__ == '__main__':
     # Optional reference GPU component_scores.csv. Ranking excludes the evaluated task ID.
     CIRCUIT_REFERENCE_SCORES = os.environ.get('CIRCUIT_REFERENCE_SCORES') or None
     CIRCUIT_RANDOM_REPEATS = int(os.environ.get('CIRCUIT_RANDOM_REPEATS', '3'))
+    # Where the clean/corrupted activation caches live: 'cuda' (fast) or 'cpu' (APPS_LOW_VRAM; saves ~1.3-1.7 GiB
+    # of GPU memory on 4k-token tasks). Values are copied exactly, so results are identical either way.
+    CIRCUIT_CACHE_DEVICE = os.environ.get('CIRCUIT_CACHE_DEVICE', 'cuda').strip().lower()
+    if CIRCUIT_CACHE_DEVICE not in {'cuda', 'cpu'}:
+        raise ValueError('CIRCUIT_CACHE_DEVICE must be cuda or cpu')
+    LOW_VRAM = os.environ.get('APPS_LOW_VRAM', '0') == '1'
     if not CIRCUIT_PROPORTIONS or any(not 0 < p <= 1 for p in CIRCUIT_PROPORTIONS):
         raise ValueError('CIRCUIT_PROPORTIONS must contain values in (0,1]')
     if CIRCUIT_MIN_GAP <= 0 or CIRCUIT_RANDOM_REPEATS < 1:
@@ -839,6 +855,14 @@ elif __name__ == '__main__':
             if unexpected:
                 raise RuntimeError(f'FP16 comparison requires floating model parameters to be FP16; found {sorted(unexpected)}')
         print('Loaded model dtype:', model.dtype, flush=True)
+        if device == 'cuda':
+            total_gib = torch.cuda.get_device_properties(0).total_memory / 2**30
+            weights_gib = sum(p.numel()*p.element_size() for p in model.parameters()) / 2**30
+            print(f'GPU memory: {total_gib:.1f} GiB total; fp16 weights {weights_gib:.2f} GiB; '
+                  f'low-VRAM mode {"ON" if LOW_VRAM else "off"}; circuit caches on {CIRCUIT_CACHE_DEVICE}', flush=True)
+            if total_gib < 7.5 and not LOW_VRAM:
+                log_event(f'This GPU has {total_gib:.1f} GiB. Set APPS_LOW_VRAM=1 (results unchanged) so circuit caches '
+                          'live in CPU RAM; otherwise long tasks may be skipped for lack of GPU memory.', 'MEMORY')
         # Fail before measurement if the new architecture cannot expose the
         # decoder hooks required by mechanistic replay.
         if ENABLE_MI:
@@ -2546,24 +2570,29 @@ if __name__ == '__main__':
         for kind, l, h in patch:
             by_layer.setdefault((kind, l), []).append(h)
         handles = []
+        # CIRCUIT_CACHE_DEVICE='cpu' keeps the caches in CPU RAM; .to() copies are exact, so the patched values
+        # (and every result) are bit-identical to keeping them on the GPU. With 'cuda' the .to() calls are no-ops.
+        store = 'cpu' if CIRCUIT_CACHE_DEVICE == 'cpu' else None
+        def keep(t):
+            return t.detach().to(store) if store else t.detach().clone()
         def o_pre(l):
             def fn(mod, args):
                 x = args[0]
                 if cache is not None:
-                    cache[('head', l)] = x.detach().clone()
+                    cache[('head', l)] = keep(x)
                 hs = by_layer.get(('head', l))
                 if hs:
                     v = x.clone().view(*x.shape[:-1], heads, -1)
-                    s = source[('head', l)].view(*x.shape[:-1], heads, -1)
+                    s = source[('head', l)].to(x.device).view(*x.shape[:-1], heads, -1)
                     v[..., hs, :] = s[..., hs, :]
                     return (v.view_as(x),) + tuple(args[1:])
             return fn
         def mlp_post(l):
             def fn(mod, args, out):
                 if cache is not None:
-                    cache[('mlp', l)] = out.detach().clone()
+                    cache[('mlp', l)] = keep(out)
                 if ('mlp', l) in by_layer:
-                    return source[('mlp', l)]
+                    return source[('mlp', l)].to(out.device)
             return fn
         try:
             for l, layer in enumerate(layers):
@@ -4025,6 +4054,8 @@ if __name__ == '__main__':
                     'reference_scores': CIRCUIT_REFERENCE_SCORES, 'random_repeats': CIRCUIT_RANDOM_REPEATS,
                     'random_circuits': 'drawn once per task and size, shared by all rankings',
                     'granularity': 'node-level heads/MLPs, MIB-inspired (not edge-level MIB benchmark)',
+                    'cache_device': CIRCUIT_CACHE_DEVICE, 'low_vram_mode': LOW_VRAM,
+                    'oom_handling': 'a task that runs out of GPU memory is skipped and listed in circuits/circuit_status.csv',
                     'min_gap_nats': CIRCUIT_MIN_GAP},
         'probes': {'enabled': MI_PROBES, 'layer_fractions': PROBE_LAYER_FRACTIONS, 'C': PROBE_C,
                    'cv': 'GroupKFold by task', 'control_task': 'random label per input-token type (Hewitt & Liang 2019)',
