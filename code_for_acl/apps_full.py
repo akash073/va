@@ -1,6 +1,10 @@
 # APPS v2.0: CodeEval v8.2 MI and isolated component energy port.
 # Run under Linux/WSL2 with CUDA and official APPS grading.
-# Component profiling defaults to first task per model; use COMPONENT_ENERGY_LAYERS=sample for pilots.
+# v2.0 safe: every setting below is a DEFAULT; `export NAME=value` in the shell before running wins
+# (e.g. export APPS_MODE=regrade). Expensive analyses (circuits, probes, component energy) run on a
+# stratified subset (SUBSET_RANK: the three difficulty levels interleaved, seeded; saved to
+# task_subset_order.csv), never on "the first N" tasks, which would all be introductory. Component
+# energy has a per-task time budget and prints progress. Reference validation is shared across models.
 # Edit this array to add or remove models. Each runs in a fresh process.
 MODEL_IDS = [
     # Small models (~1.5B parameters)
@@ -11,22 +15,30 @@ MODEL_IDS = [
 ]
 # ================= EXPERIMENT CONFIGURATION =================
 import os
-os.environ["APPS_TASKS"] = "0"  # Full dataset: 5,000 tasks
-os.environ["APPS_MODE"] = "collect"
+# setdefault: a value exported in the shell before running takes priority over these defaults.
+_d = os.environ.setdefault
+_d("APPS_TASKS", "999")       # first 333 tasks per complexity level
+_d("APPS_MODE", "collect")    # collect | regrade | replay | preflight | compare
 
-# Mechanistic interpretability
-os.environ["MI_ABLATION"] = "1"
-os.environ["MI_ABLATION_TASK_LIMIT"] = "5000"
-os.environ["MI_CIRCUIT"] = "1"
-os.environ["CIRCUIT_TASK_LIMIT"] = "5000"
-os.environ["MI_PROBES"] = "1"
+# Mechanistic interpretability (cheap per task: all tasks)
+_d("MI_ABLATION", "1")
+_d("MI_LAYER_ABLATION", "1")
+_d("MI_ABLATION_TASK_LIMIT", "999")
+# Expensive analyses: stratified subset only
+_d("MI_CIRCUIT", "1")
+_d("CIRCUIT_TASK_LIMIT", "30")        # ~500 patched forward passes per task on 2-4k-token APPS sequences
+_d("MI_PROBES", "1")
+_d("PROBE_TASK_LIMIT", "100")         # ~45 logistic-regression fits per layer and label; 0 = all tasks
 
-# Component energy analysis
-os.environ["COMPONENT_ENERGY"] = "1"
-os.environ["COMPONENT_ENERGY_TASK_LIMIT"] = "0"
-os.environ["COMPONENT_ENERGY_LAYERS"] = "all"
-os.environ["COMPONENT_ENERGY_REPEATS"] = "1"
-os.environ["COMPONENT_ENERGY_PROJECTIONS"] = "1"
+# Component energy analysis (stratified subset, sampled layers, time budget per task)
+_d("COMPONENT_ENERGY", "1")
+_d("COMPONENT_ENERGY_TASK_LIMIT", "20")             # 0 = every task (weeks of GPU time)
+_d("COMPONENT_ENERGY_LAYERS", "sample")             # first, middle, last layer; 'all' = every layer
+_d("COMPONENT_ENERGY_REPEATS", "3")                 # 3 repeats give a spread (CV) per component
+_d("COMPONENT_ENERGY_PROJECTIONS", "0")
+_d("COMPONENT_ENERGY_BYPASS", "1")
+_d("COMPONENT_ENERGY_MAX_TOKENS", "4096")           # APPS prompt+answer is often >1024 tokens; 1024 skipped most replays
+_d("COMPONENT_ENERGY_TASK_BUDGET_SECONDS", "900")   # stop profiling a task after 15 min; 0 = no limit
 # ============================================================
 
 
@@ -205,7 +217,11 @@ elif __name__ == '__main__' and os.environ.get('APPS_MODEL_WORKER') != '1':
     import json
     root = Path(os.environ.get('APPS_ROOT', str(Path.cwd()/'apps_2021'))).expanduser().resolve()
     root.mkdir(parents=True, exist_ok=True)
-    pointer = root / 'active_collect_run.json'
+    # One pointer per task count: a 10-task pilot must not adopt the 999-task run (its manifest would not
+    # match and the worker would stop). The 999 name is kept so an existing interrupted run is still found.
+    tasks_key = os.environ.get('APPS_TASKS', '10').strip()
+    pointer = root / ('active_collect_run_first999.json' if tasks_key == '999'
+                      else f'active_collect_run_tasks{tasks_key}.json')
     run_id = os.environ.get('RUN_ID')
     if mode == 'collect' and not run_id and os.environ.get('APPS_NEW_RUN') != '1' and pointer.is_file():
         run_id = json.loads(pointer.read_text())['run_id']
@@ -239,11 +255,19 @@ elif __name__ == '__main__' and os.environ.get('APPS_MODEL_WORKER') != '1':
             script_path.write_text(source, encoding='utf-8')
         else:
             script_path = Path(__file__).resolve()
+        failed = []
         for model_id in models:
             env = os.environ.copy()
             env.update(APPS_MODEL_WORKER='1', APPS_MODEL_ID=model_id, RUN_ID=run_id)
             print(f'\n=== Running {model_id} | {run_id} ===', flush=True)
-            subprocess.run([sys.executable, str(script_path)], env=env, check=True)
+            # One failing model no longer stops the others; rerunning the same command resumes it.
+            code = subprocess.run([sys.executable, str(script_path)], env=env).returncode
+            if code != 0:
+                failed.append((model_id, code))
+                print(f'!!! {model_id} failed (exit {code}); continuing with the next model', flush=True)
+    if failed:
+        print('Models that failed (rerun the same command to resume them):', failed, '| RUN_ID:', run_id, flush=True)
+        sys.exit(1)
     print('All selected model runs completed:', run_id, flush=True)
 elif __name__ == '__main__':
     # APPS + mechanistic interpretability telemetry (v1.2: timeout=fail, KV-cache size, idle baseline,
@@ -471,9 +495,18 @@ elif __name__ == '__main__':
     CE_PROJECTIONS = os.environ.get('COMPONENT_ENERGY_PROJECTIONS','0') == '1'
     CE_BYPASS = os.environ.get('COMPONENT_ENERGY_BYPASS','1') == '1'
     CE_PROFILE_ID = time.strftime('%Y%m%dT%H%M%S')+'_'+uuid.uuid4().hex[:8]
+    # Wall-clock budget per task for component profiling; components not reached in time are recorded with
+    # status 'time_budget_exceeded' (never measured, never estimated). 0 = no limit.
+    CE_TASK_BUDGET_SECONDS = float(os.environ.get('COMPONENT_ENERGY_TASK_BUDGET_SECONDS', '900'))
+    CE_PROGRESS_EVERY = int(os.environ.get('COMPONENT_ENERGY_PROGRESS_EVERY', '10'))  # progress line every N components
     if CE_ENABLED and (CE_TASK_LIMIT<0 or CE_REPEATS<1 or not (0<CE_MIN_SECONDS<=CE_MAX_SECONDS)
-                      or CE_MAX_TOKENS<1 or not CE_PHASES or not set(CE_PHASES)<={'prefill','replay'}):
+                      or CE_MAX_TOKENS<1 or not CE_PHASES or not set(CE_PHASES)<={'prefill','replay'}
+                      or CE_TASK_BUDGET_SECONDS<0 or CE_PROGRESS_EVERY<1):
         raise ValueError('Invalid COMPONENT_ENERGY profiling settings')
+    # Probes use at most this many tasks (stratified subset, see SUBSET_RANK); 0 = every task.
+    PROBE_TASK_LIMIT = int(os.environ.get('PROBE_TASK_LIMIT', '100'))
+    if PROBE_TASK_LIMIT < 0:
+        raise ValueError('PROBE_TASK_LIMIT must be >= 0')
 
     # ---- v7: circuit sufficiency / completeness (all teacher-forced, after energy measurement) ----
     # Counterfactual input: the problem statement inside the prompt is masked (or shuffled) at the same
@@ -575,6 +608,10 @@ elif __name__ == '__main__':
     # Sanity-check the benchmark tests against their own reference solutions.
     # Reference failure is UNKNOWN; tasks without a supplied reference are still graded against APPS tests.
     VALIDATE_REFERENCE_TESTS = True
+    # Reference validation depends on the task and this machine's grader, not on the model, so its results
+    # are shared by all models (and later runs) on this machine instead of being recomputed per model.
+    # Only definite results (pass/fail) are shared; grader errors and watchdog timeouts are retried.
+    REFERENCE_CACHE_SHARED = os.environ.get('APPS_SHARED_REFERENCE_CACHE', '1') == '1'
     # Preserve whole candidate, including stdin/stdout and main guards.
     SANITIZE_GENERATED_CODE = False
     PROMPT_FORMAT = 'apps_question_starter_io_contract'
@@ -696,21 +733,40 @@ elif __name__ == '__main__':
     else:
         if sum(SAMPLE_COUNTS.values()) != MAX_TASKS:
             raise ValueError(f'SAMPLE_COUNTS sums to {sum(SAMPLE_COUNTS.values())}, not MAX_TASKS={MAX_TASKS}')
-        groups = [tasks[tasks['complexity'] == level].sample(n=SAMPLE_COUNTS[level], random_state=SEED)
-                  for level in COMPLEXITY_LEVELS]
-        tasks = pd.concat(groups).sort_values(['complexity', 'task_id'])
+        # Deterministic first tasks within each difficulty, ordered by numeric problem ID.
+        groups = [tasks[tasks['complexity'] == level]
+                  .sort_values('task_id', key=lambda ids: ids.map(int))
+                  .head(SAMPLE_COUNTS[level]) for level in COMPLEXITY_LEVELS]
+        tasks = pd.concat(groups, ignore_index=True)
         assert len(tasks) == MAX_TASKS
     tasks = tasks.reset_index(drop=True)
     if tasks.empty:
         raise ValueError('No tasks selected; check COMPLEXITY_LEVELS and MAX_TASKS')
+    if MAX_TASKS == 999 and tasks.groupby('complexity').size().to_dict() != {1:333, 2:333, 3:333}:
+        raise ValueError('Expected exactly 333 tasks per complexity level for the 999-task experiment.')
     save_complexity_distribution(tasks, 'selected_complexity_summary.csv')
     benchmark_status = 'APPS_2021_test'
     benchmark_source = DATASET_URL
     tasks[['task_id','complexity','complexity_level','native_difficulty','topic','problem_type','reference_available','source_url','task_sha256']].to_csv(OUT / 'task_manifest.csv', index=False)
     print(tasks.groupby('complexity_level').size())
     print('APPS tasks:', len(tasks))
+    # Stratified, seeded order for the expensive analyses (circuits, probes, component energy, ablations).
+    # tasks is sorted by difficulty, so "the first N" would all be introductory. Each level is shuffled
+    # (seeded) and the levels are interleaved in proportion to their size, so every prefix of SUBSET_RANK
+    # keeps the introductory/interview/competition mix. It depends only on the task IDs and SEED, so it is
+    # identical on every GPU and in replay/regrade. Written to its own file so task_manifest.csv (and the
+    # manifest hash that compare mode matches runs on) stays exactly as before.
+    _rng_subset = np.random.default_rng(SEED + 7)
+    _keys = []
+    for _lvl, _g in tasks.groupby('complexity', sort=True):
+        _ids = _rng_subset.permutation(np.array(sorted(_g['task_id'].astype(str), key=int)))
+        _keys += [((j + 0.5) / len(_ids), int(_lvl), str(t)) for j, t in enumerate(_ids)]
+    SUBSET_RANK = {t: i for i, (_, _, t) in enumerate(sorted(_keys))}
+    pd.DataFrame({'task_id': list(SUBSET_RANK), 'subset_rank': list(SUBSET_RANK.values())}) \
+        .merge(tasks[['task_id', 'complexity_level']].astype({'task_id': str}), on='task_id') \
+        .to_csv(OUT / 'task_subset_order.csv', index=False)
     # Reject changed experiment settings for checkpoints created by this version.
-    settings = {k:v for k,v in globals().copy().items() if k.isupper() and k.startswith(('MI_', 'CE_', 'CIRCUIT_', 'PROBE_', 'SAE_', 'DAME_', 'GRADING_')) and k != 'CE_PROFILE_ID' and isinstance(v,(str,int,float,bool,list,tuple,type(None)))}
+    settings = {k:v for k,v in globals().copy().items() if k.isupper() and k.startswith(('MI_', 'CE_', 'CIRCUIT_', 'PROBE_', 'SAE_', 'DAME_', 'GRADING_')) and k not in ('CE_PROFILE_ID', 'CE_PROGRESS_EVERY') and isinstance(v,(str,int,float,bool,list,tuple,type(None)))}
     settings.update(model=MODEL_ID, revision=MODEL_REVISION, dataset=DATASET_SHA256,
                     manifest=tasks['task_sha256'].tolist(), gpu=GPU_FOLDER,
                     max_new_tokens=MAX_NEW_TOKENS, seed=SEED, greedy_strict=GREEDY_STRICT,
@@ -720,7 +776,23 @@ elif __name__ == '__main__':
     config_path=OUT/'resume_config.json'
     if RESUME:
         if config_path.exists() and json.loads(config_path.read_text()) != settings:
-            raise ValueError('Resume configuration changed; restore original settings or use APPS_NEW_RUN=1.')
+            old_settings = json.loads(config_path.read_text())
+            changed = sorted(k for k in set(old_settings) | set(settings) if old_settings.get(k) != settings.get(k))
+            # Analysis settings only act after generation. If they changed before any diagnostics were saved,
+            # the saved generations stay valid: keep them and apply the new analysis settings.
+            analysis_only = all(k.startswith(('MI_', 'CE_', 'CIRCUIT_', 'PROBE_', 'SAE_', 'DAME_')) for k in changed)
+            diagnostics_started = (bool(saved_records(OUT/'diagnostics_checkpoint.jsonl'))
+                                   or any(OUT.glob('resume_v7_*.json')))
+            if analysis_only and not diagnostics_started:
+                log_event('RESUME: analysis settings changed before diagnostics started; saved generations are kept '
+                          'and the new settings apply: ' + ', '.join(changed), 'RESUME')
+                atomic_json(settings, config_path)
+            else:
+                raise ValueError(
+                    f'Resume configuration changed: {", ".join(changed)}. Generation/grading settings must match the '
+                    f'saved run; use APPS_NEW_RUN=1 for a new run. To keep the generations and redo only the analyses '
+                    f'with new settings, first move diagnostics_checkpoint.jsonl, mi_replay/, component_energy/, '
+                    f'circuits/, probes/, resume_v7_*.json and resume_component_profile.json out of {OUT}.')
         if not config_path.exists():
             if (OUT/'all_attempts.jsonl').exists():
                 print('Adopting legacy checkpoint: verify original hardware, dependencies and settings manually.', flush=True)
@@ -1673,21 +1745,45 @@ if __name__ == '__main__':
                 result=run_apps_tests(code,task,role='preflight_'+role)
                 reference_rows.append(dict(task_id=task['task_id'],role=role,status=result[0],expected=want,error_type=result[1],details=result[3]))
         ready=all(r['status'] is r['expected'] for r in reference_rows)
+        # Machine-level cache shared by all models: same machine, grader, evaluator and timeouts only.
+        grader_id = hashlib.sha256((str(EVALUATOR_DIR.resolve()) + '|' +
+                                    os.environ.get('APPS_GRADER_PYTHON', sys.executable)).encode()).hexdigest()[:10]
+        shared_path = ROOT/'reference_validation_cache'/(
+            re.sub(r'[^A-Za-z0-9_.-]+', '_', f'{platform.node()}_{platform.system()}')
+            + f'_grader{grader_id}_case{GRADING_TIMEOUT_SECONDS}s_proc{GRADING_PROCESS_TIMEOUT_SECONDS}s.csv')
+        shared_refs = {}
+        if REFERENCE_CACHE_SHARED:
+            shared_path.parent.mkdir(parents=True, exist_ok=True)
+            shared_refs = {(str(x['task_id']), str(x['task_sha256'])): x for x in saved_records(shared_path)}
+        shared_hits = 0
+        def save_shared():
+            if REFERENCE_CACHE_SHARED and shared_refs:
+                atomic_frame(pd.DataFrame(list(shared_refs.values())), shared_path)
         if ready:
             for task in tasks.to_dict('records'):
-                tid=str(task['task_id'])
+                tid=str(task['task_id']); tsha=str(task['task_sha256'])
                 if tid in previous_refs:
                     old=previous_refs[tid]
                     result=(parse_pass(old['status']),old['error_type'],'reference',old['details'])
+                elif (tid, tsha) in shared_refs:
+                    old=shared_refs[(tid, tsha)]
+                    result=(parse_pass(old['status']),old['error_type'],'reference',old['details'])
+                    shared_hits += 1
                 elif task['reference_available']:
                     result=run_apps_tests(task['canonical_solution'],task,role='reference')
+                    if REFERENCE_CACHE_SHARED and result[0] is not None:   # share only definite pass/fail results
+                        shared_refs[(tid, tsha)] = dict(task_id=tid, task_sha256=tsha, status=result[0],
+                                                        error_type=result[1], details=result[3])
                 else:
                     result=(None,'MISSING_REFERENCE','reference','Released APPS input/output tests will be used without canonical validation.')
                 REFERENCE_VALIDATION_CACHE[tid]=result
                 reference_rows.append(dict(task_id=tid,role='reference',status=result[0],expected=True,error_type=result[1],details=result[3],complexity_level=task['complexity_level']))
                 if len(REFERENCE_VALIDATION_CACHE)%25==0:
                     atomic_frame(pd.DataFrame(reference_rows), OUT/'grader_preflight.csv')
-                    print(f'Reference validation: {len(REFERENCE_VALIDATION_CACHE)}/{len(tasks)}',flush=True)
+                    save_shared()
+                    print(f'Reference validation: {len(REFERENCE_VALIDATION_CACHE)}/{len(tasks)} '
+                          f'({shared_hits} reused from {shared_path.name})',flush=True)
+            save_shared()
             valid=sum(r[0] is True for r in REFERENCE_VALIDATION_CACHE.values())
             no_ref=sum(r[1]=='MISSING_REFERENCE' for r in REFERENCE_VALIDATION_CACHE.values())
             ready=(valid+no_ref)>0
@@ -2489,7 +2585,11 @@ if __name__ == '__main__':
         sizes = sorted({N} | {max(1, min(N, int(round(p*N)))) for p in CIRCUIT_PROPORTIONS})
         lookup = {str(t['task_id']): t for t in tasks.to_dict('records')}
         prepared, score_rows, status_rows = [], [], []
-        for ti, row in enumerate(attempt_rows.to_dict('records')):
+        # Stratified subset: tasks in SUBSET_RANK order; ti = the task's rank (also seeds its corruption/random circuits).
+        ranked_rows = sorted(attempt_rows.to_dict('records'),
+                             key=lambda r: SUBSET_RANK.get(str(r['task_id']), len(SUBSET_RANK)))
+        for row in ranked_rows:
+            ti = SUBSET_RANK.get(str(row['task_id']), len(SUBSET_RANK))
             if ti >= CIRCUIT_TASK_LIMIT:
                 break
             tid = str(row['task_id'])
@@ -2694,7 +2794,11 @@ if __name__ == '__main__':
         from sklearn.feature_extraction import FeatureHasher
         folder = OUT/'probes'; folder.mkdir(exist_ok=True)
         parts = []
-        for row in attempt_rows.to_dict('records'):
+        probe_rows = sorted(attempt_rows.to_dict('records'),
+                            key=lambda r: SUBSET_RANK.get(str(r['task_id']), len(SUBSET_RANK)))
+        if PROBE_TASK_LIMIT > 0:
+            probe_rows = probe_rows[:PROBE_TASK_LIMIT]   # stratified subset (all three difficulty levels)
+        for row in probe_rows:
             pf, tf = row.get('mi_probe_acts_file'), row.get('mi_tokens_file')
             if not isinstance(pf, str) or not Path(pf).is_file() or not isinstance(tf, str) or not Path(tf).is_file():
                 continue
@@ -3113,6 +3217,9 @@ if __name__ == '__main__':
             return {'component_energy_status': 'disabled_or_non_cuda'}
         if CE_TASK_LIMIT > 0 and task_index >= CE_TASK_LIMIT:
             return {'component_energy_status': 'outside_task_limit'}
+        ce_t0 = time.perf_counter()
+        def over_budget():
+            return CE_TASK_BUDGET_SECONDS > 0 and time.perf_counter() - ce_t0 > CE_TASK_BUDGET_SECONDS
         p, g = row.get('prompt_token_ids'), row.get('generated_token_ids')
         if not isinstance(p, (list, tuple, np.ndarray)) or not isinstance(g, (list, tuple, np.ndarray)):
             return {'component_energy_status': 'missing_token_ids'}
@@ -3289,8 +3396,15 @@ if __name__ == '__main__':
                 idle_w=idle_sample()
                 # Reverse order on alternating tasks to reduce fixed temperature/order bias.
                 if task_index%2: targets.reverse()
-                for li,label,mod,group in targets:
+                log_event(f'COMPONENT ENERGY task={row["task_id"]} phase={phase} tokens={len(seq)} '
+                          f'components={len(targets)} repeats={CE_REPEATS}')
+                for ci,(li,label,mod,group) in enumerate(targets,1):
                     meta={**meta0,'layer':li,'component':label,'accounting_group':group}
+                    if over_budget():
+                        summary.append({**meta,'status':'time_budget_exceeded'}); continue
+                    if ci % CE_PROGRESS_EVERY == 0 or ci == len(targets):
+                        log_event(f'  component {ci}/{len(targets)} phase={phase} '
+                                  f'elapsed={time.perf_counter()-ce_t0:.0f}s')
                     args_kwargs=captured.get((li,label))
                     if args_kwargs is None:
                         summary.append({**meta,'status':'not_called'}); continue
@@ -3315,6 +3429,9 @@ if __name__ == '__main__':
                                   'accounting_group':'paired_full_forward_intervention'}
                         if fmt=='unsupported' or fmt is None:
                             intervention.append({**pairmeta,'status':'unsupported_layer_output_format'}); continue
+                        if over_budget():
+                            intervention.append({**pairmeta,'status':'time_budget_exceeded'}); continue
+                        log_event(f'  layer bypass layer={li} elapsed={time.perf_counter()-ce_t0:.0f}s')
                         original=layer.forward; had_local='forward' in layer.__dict__
                         def bypass(*args,**kwargs):
                             x=args[0] if args else kwargs.get('hidden_states')
@@ -3403,10 +3520,15 @@ if __name__ == '__main__':
             current = getattr(model.config,'_commit_hash',None)
             if old and (current is None or old != {str(current)}):
                 raise ValueError(f'Replay model revision mismatch: original={old}, loaded={current}. Set MODEL_REVISION to original SHA.')
-        for task_index, row in enumerate(attempt_rows.to_dict('records')):
+        total_rows = len(attempt_rows); diag_t0 = time.perf_counter()
+        for position, row in enumerate(attempt_rows.to_dict('records')):
             tid = str(row['task_id'])
+            # Limits (ablations, component energy) use the stratified rank, not the position in the sorted list.
+            task_index = SUBSET_RANK.get(tid, position)
             if tid in saved:
                 rows.append(saved[tid]); continue
+            log_event(f'DIAGNOSTICS START [{position+1}/{total_rows}] task={tid} subset_rank={task_index} '
+                      f'elapsed={(time.perf_counter()-diag_t0)/60:.1f} min')
             if tid not in reference_cache:
                 reference_cache[tid] = structure_metrics(str(lookup[tid]['canonical_solution']), 'reference')
                 if not lookup[tid]['reference_available']:
@@ -3771,7 +3893,9 @@ if __name__ == '__main__':
                         'uncertainty_enabled': ENABLE_UNCERTAINTY,
                         'estimator': 'MeanTokenEntropy', 'entropy_units': 'nats',
                         'replay': 'raw logits, exact workflow token IDs, EOS included if generated',
-                        'energy_excluded': True, 'sampling': 'seeded stratified random'},
+                        'energy_excluded': True,
+                        'sampling': 'first N tasks per difficulty by numeric problem_id (near-balanced); '
+                                    'expensive analyses on the SUBSET_RANK prefix (task_subset_order.csv)'},
         'dataset_complexity_distribution': actual_distribution,
         'selected_complexity_distribution': {int(k): int(v) for k, v in tasks.groupby('complexity').size().items()},
         'logging_directory': str(LOG_DIR.resolve()),
@@ -3827,6 +3951,10 @@ if __name__ == '__main__':
         'phases':list(CE_PHASES),'repeats':CE_REPEATS,'min_seconds':CE_MIN_SECONDS,
         'max_seconds':CE_MAX_SECONDS,'max_tokens':CE_MAX_TOKENS,'projections':CE_PROJECTIONS,
         'actual_layer_bypass':CE_BYPASS,
+        'task_budget_seconds':CE_TASK_BUDGET_SECONDS,
+        'task_selection':'stratified SUBSET_RANK prefix (task_subset_order.csv), not the first N sorted tasks',
+        'probe_task_limit':PROBE_TASK_LIMIT, 'circuit_task_limit':CIRCUIT_TASK_LIMIT,
+        'reference_cache_shared':REFERENCE_CACHE_SHARED,
         'scope':'repeated isolated component calls on captured fixed inputs; no-cache; separate from generation',
         'meter':'NVML whole-device total energy counter; unresolved windows remain missing',
         'head_energy':'not measured; fused attention is profiled at module level',
@@ -3838,7 +3966,7 @@ if __name__ == '__main__':
     metadata['grader_platform']=platform.platform()
     metadata['grade_mode']=GRADE_MODE
     metadata['grader_setup_error']=GRADER_SETUP_ERROR
-    metadata['task_sample_source']=str(manifest_source) if manifest_source is not None else 'seeded_stratified_random'
+    metadata['task_sample_source']=str(manifest_source) if manifest_source is not None else 'first_n_per_difficulty_by_problem_id'
     metadata['candidate_timeout_scored_as']='failure (TimeoutError)'
     metadata['idle_baseline']=dict(IDLE_BASELINE) if IDLE_BASELINE else None
     metadata['energy_methods']=['nvml_total_energy_counter','nvmlDeviceGetSamples_power_held_back_attribution',
