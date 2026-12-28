@@ -4,6 +4,10 @@
 #   tasks of the 999-task run, so the two experiments share these 30 problems.
 # APPS_SAMPLING=random: 10 per level drawn at random with the fixed seed (42); same 30 on every machine.
 # Run under Linux/WSL2 with CUDA and official APPS grading.
+# Grading: standard-input programs run judge-style (APPS_STDIN_RUNNER=process, default): one real Python process
+# per test case with the input file on stdin, judged by APPS's own comparison rules. The original in-process
+# APPS harness fails some correct programs (exit()/quit(), sys.stdin.buffer, global variables, from sys import
+# stdin/stdout, os.read(0)); it is also run, as column inprocess_pass, so both Pass@1 values are reported.
 # v2.0 safe: every setting below is a DEFAULT; `export NAME=value` in the shell before running wins
 # (e.g. export APPS_MODE=regrade). Expensive analyses (circuits, probes, component energy) run on a
 # stratified subset (SUBSET_RANK: the three difficulty levels interleaved, seeded; saved to
@@ -496,6 +500,17 @@ elif __name__ == '__main__':
     # WARNING: local subprocesses do NOT safely isolate untrusted code.
     GRADING_TIMEOUT_SECONDS = int(os.environ.get('APPS_TEST_TIMEOUT', '4'))  # per case
     GRADING_PROCESS_TIMEOUT_SECONDS = int(os.environ.get('APPS_MIN_PROCESS_TIMEOUT', '70'))
+    # How standard-input programs are executed. 'process' (default): each test case runs as a real Python process
+    # with the input file on stdin, as on an online judge; outputs are judged with APPS's own comparison rules.
+    # 'inprocess': the original APPS harness (exec inside a mocked stdin), which marks some correct programs as
+    # failing: exit()/quit(), sys.stdin.buffer, global variables, `from sys import stdin/stdout`, os.read(0).
+    GRADING_STDIN_RUNNER = os.environ.get('APPS_STDIN_RUNNER', 'process').strip().lower()
+    if GRADING_STDIN_RUNNER not in {'process', 'inprocess'}:
+        raise ValueError('APPS_STDIN_RUNNER must be process or inprocess')
+    GRADING_PROCESS_GRACE_SECONDS = float(os.environ.get('APPS_PROCESS_GRACE_SECONDS', '1.0'))  # interpreter start-up per case
+    # Also grade every standard-input candidate with the original in-process harness (column inprocess_pass), so
+    # both numbers can be reported.
+    GRADING_ALSO_INPROCESS = GRADING_STDIN_RUNNER == 'process' and os.environ.get('APPS_ALSO_INPROCESS', '1') == '1'
     # GPU idle power, measured once per model after warm-up, is subtracted to give energy above idle.
     IDLE_BASELINE_SECONDS = float(os.environ.get('IDLE_BASELINE_SECONDS', '10'))
     # Skip each decoder layer in turn (teacher-forced) for the first MI_ABLATION_TASK_LIMIT tasks.
@@ -619,7 +634,12 @@ elif __name__ == '__main__':
     DAME_CONTEXT_TOKENS = int(os.environ.get('DAME_CONTEXT_TOKENS', '12'))
     if min(GRADING_TIMEOUT_SECONDS,GRADING_PROCESS_TIMEOUT_SECONDS,MAX_NEW_TOKENS)<=0:
         raise ValueError('Timeouts and MAX_NEW_TOKENS must be positive')
-    TIMEOUT_MECHANISM = 'sigalrm_per_case_plus_process_watchdog'
+    TIMEOUT_MECHANISM = ('stdin: per-case process wall limit (case timeout + start-up grace); call-based: sigalrm per case; '
+                         'plus an outer watchdog' if GRADING_STDIN_RUNNER == 'process' else 'sigalrm_per_case_plus_process_watchdog')
+    GRADER_DESCRIPTION = ('APPS testing_util comparison rules; standard-input programs run as real Python processes, one per '
+                          'test case, with the case input as a file on stdin; call-based programs through testing_util.run_test'
+                          if GRADING_STDIN_RUNNER == 'process' else
+                          'APPS original testing_util.run_test (in-process, mocked stdin), per-case timeout and outer watchdog')
     # Mandatory correctness grading (replay must reuse matching saved results).
     GRADE_MODE = os.environ.get('APPS_GRADE', 'required').strip().lower()
     if GRADE_MODE != 'required':
@@ -815,11 +835,15 @@ elif __name__ == '__main__':
             changed = sorted(k for k in set(old_settings) | set(settings) if old_settings.get(k) != settings.get(k))
             # Analysis settings only act after generation. If they changed before any diagnostics were saved,
             # the saved generations stay valid: keep them and apply the new analysis settings.
-            analysis_only = all(k.startswith(('MI_', 'CE_', 'CIRCUIT_', 'PROBE_', 'SAE_', 'DAME_')) for k in changed)
+            # Grader settings only act at grading, the last step: they may change until grading has started.
+            analysis_keys = [k for k in changed if k.startswith(('MI_', 'CE_', 'CIRCUIT_', 'PROBE_', 'SAE_', 'DAME_'))]
+            grading_keys = [k for k in changed if k.startswith('GRADING_')]
+            other_keys = [k for k in changed if k not in analysis_keys and k not in grading_keys]
             diagnostics_started = (bool(saved_records(OUT/'diagnostics_checkpoint.jsonl'))
                                    or any(OUT.glob('resume_v7_*.json')))
-            if analysis_only and not diagnostics_started:
-                log_event('RESUME: analysis settings changed before diagnostics started; saved generations are kept '
+            grading_started = OFFICIAL_RESULTS_CSV.is_file()
+            if not other_keys and not (analysis_keys and diagnostics_started) and not (grading_keys and grading_started):
+                log_event('RESUME: analysis/grader settings changed before those steps started; saved generations are kept '
                           'and the new settings apply: ' + ', '.join(changed), 'RESUME')
                 atomic_json(settings, config_path)
             else:
@@ -1515,7 +1539,7 @@ elif __name__ == '__main__':
             revision = row.get('model_revision')
             if revision and revision != getattr(model.config, '_commit_hash', None):
                 raise ValueError('Model revision changed; pin MODEL_REVISION to the original commit.')
-            for field in ('official_pass','pass_at_1','correctness_unknown','scoring_policy','pass_at_1_percent_task'):
+            for field in ('official_pass','pass_at_1','correctness_unknown','scoring_policy','pass_at_1_percent_task','inprocess_pass'):
                 row.pop(field, None)
             seen.add(tid)
         return seen
@@ -1623,17 +1647,93 @@ elif __name__ == '__main__':
 
 
     GRADER_WORKER = r"""
-import json, sys, traceback, signal
+import copy, json, os, signal, subprocess, sys, tempfile, traceback
 from pathlib import Path
 
+# Standard-input programs are executed the way online judges run them: one real Python process per test
+# case, the case input as a real file on stdin, stdout captured from that process. exit()/quit(),
+# sys.stdin.buffer, global variables, `from sys import stdin/stdout` and fast I/O (os.read on fd 0) all
+# behave normally. The captured output is then judged with APPS's own comparison rules (testing_util.run_test
+# on a stand-in program that prints exactly that output), so the scoring rules are unchanged.
+# Destructive os/shutil/subprocess calls are disabled in the candidate process, as in APPS reliability_guard,
+# but exit()/quit() keep working. This is NOT a security sandbox.
+CANDIDATE_RUNNER = '''
+import os, runpy, shutil, subprocess, sys
+path = sys.argv[1]
+sys.argv = [path]
+for _name in ("kill", "killpg", "system", "putenv", "remove", "removedirs", "rmdir", "fchdir", "setuid",
+              "fork", "forkpty", "rename", "renames", "truncate", "replace", "unlink", "chroot"):
+    if hasattr(os, _name):
+        setattr(os, _name, None)
+shutil.rmtree = None
+shutil.move = None
+subprocess.Popen = None
+try:
+    runpy.run_path(path, run_name="__main__")
+except SystemExit:
+    pass  # as in the APPS harness: sys.exit()/exit()/quit() end the program normally
+'''
+
+def run_cases_as_processes(candidate, inputs, timeout, grace):
+    killpg = os.killpg  # kept: APPS run_test later disables os.killpg and subprocess.Popen in this process
+    statuses, outputs, errors = [], [], []
+    with tempfile.TemporaryDirectory(prefix='apps_case_') as d:
+        d = Path(d)
+        (d / 'candidate.py').write_text(candidate, encoding='utf-8')
+        (d / 'runner.py').write_text(CANDIDATE_RUNNER, encoding='utf-8')
+        env = {k: os.environ[k] for k in ('PATH', 'HOME', 'LANG', 'LC_ALL', 'TMPDIR', 'TEMP', 'TMP', 'SYSTEMROOT',
+                                          'VIRTUAL_ENV', 'CONDA_PREFIX', 'LD_LIBRARY_PATH') if k in os.environ}
+        env.update(OMP_NUM_THREADS='1', OPENBLAS_NUM_THREADS='1', MKL_NUM_THREADS='1')
+        for i, case_input in enumerate(inputs):
+            text = '\n'.join(case_input) if isinstance(case_input, list) else str(case_input)
+            in_path, out_path, err_path = d / f'in{i}.txt', d / f'out{i}.txt', d / f'err{i}.txt'
+            in_path.write_text(text, encoding='utf-8')
+            with in_path.open('rb') as fin, out_path.open('wb') as fout, err_path.open('wb') as ferr:
+                proc = subprocess.Popen([sys.executable, '-I', '-B', '-X', 'utf8', str(d / 'runner.py'),
+                                         str(d / 'candidate.py')], stdin=fin, stdout=fout, stderr=ferr,
+                                        cwd=str(d), env=env, start_new_session=True)
+                try:
+                    code = proc.wait(timeout=timeout + grace)
+                    status = 'ok' if code == 0 else f'exit_{code}'
+                except subprocess.TimeoutExpired:
+                    status = 'timeout'
+                finally:
+                    try:
+                        killpg(proc.pid, signal.SIGKILL)  # also ends anything the program started
+                    except (ProcessLookupError, PermissionError):
+                        pass
+                    proc.wait()
+            statuses.append(status)
+            outputs.append(out_path.read_text(encoding='utf-8', errors='replace'))
+            errors.append(err_path.read_text(encoding='utf-8', errors='replace')[-400:])
+    return statuses, outputs, errors
+
 def main():
-    sys.path.insert(0, sys.argv[1])
+    evaluator_dir, payload_path, result_path = sys.argv[1], sys.argv[2], sys.argv[3]
+    timeout = int(sys.argv[4])
+    runner = sys.argv[5] if len(sys.argv) > 5 else 'inprocess'
+    grace = float(sys.argv[6]) if len(sys.argv) > 6 else 1.0
+    sys.path.insert(0, evaluator_dir)
+    payload = json.loads(Path(payload_path).read_text(encoding='utf-8'))
+    io_spec = payload["task"]["input_output"]
+    standard_input = not io_spec.get("fn_name")
+    use_processes = standard_input and runner == 'process'
+    runtime_backend = ("subprocess_per_case_stdin_file_apps_compare" if use_processes
+                       else "types.ModuleType_compat_main_guard")
+    extra = {}
+    if use_processes:
+        try:
+            compile(payload["candidate"], "<apps_candidate>", "exec")
+        except (SyntaxError, ValueError):
+            Path(result_path).write_text(json.dumps({'results': [-2], 'runtime_backend': runtime_backend}),
+                                         encoding='utf-8')
+            return
+        # Run every case BEFORE testing_util.run_test is called: its reliability_guard disables subprocesses here.
+        statuses, outputs, errors = run_cases_as_processes(payload["candidate"], io_spec["inputs"], timeout, grace)
+        extra = {'case_status': statuses, 'stderr_tail': [e for e in errors if e.strip()][:3]}
     # APPS uses pyext only to construct a Python module from source.
     # A deterministic ModuleType shim avoids version-dependent pyext behavior.
     import types
-    payload = json.loads(Path(sys.argv[2]).read_text(encoding='utf-8'))
-    standard_input = not payload["task"]["input_output"].get("fn_name")
-    runtime_backend = "types.ModuleType_compat_main_guard"
     shim = types.ModuleType("pyext")
     class RuntimeModule:
         @staticmethod
@@ -1651,9 +1751,26 @@ def main():
     sys.modules["pyext"] = shim
     import testing_util
     import numpy as np
-    testing_util.timeout = int(sys.argv[4])
-    raw = testing_util.run_test(problem={"input_output":payload["task"]["input_output"]},
-                                test=payload["candidate"], debug=False)
+    testing_util.timeout = timeout
+    if use_processes:
+        # APPS's own comparison rules, in ONE run_test call (its reliability_guard can run only once per process):
+        # a stand-in program that, case by case, prints exactly what the candidate printed for that case's input
+        # (outputs queued per input text, in case order, so repeated inputs keep their own outputs).
+        queued = {}
+        for i, case_input in enumerate(io_spec["inputs"]):
+            key = '\n'.join(case_input) if isinstance(case_input, list) else str(case_input)
+            queued.setdefault(key, []).append(outputs[i] if statuses[i] == 'ok' else '')
+        stand_in = ("import sys\n"
+                    "_q = sys.__dict__.setdefault('_apps_case_outputs', " + repr(queued) + ")\n"
+                    "sys.stdout.write(_q[sys.stdin.read()].pop(0))\n")
+        judged = testing_util.run_test(problem={"input_output": copy.deepcopy(io_spec)}, test=stand_in, debug=False)
+        if len(judged) != len(statuses) or any(judged[i] in (-1, -2) and not isinstance(judged[i], bool)
+                                               for i in range(len(statuses)) if statuses[i] == 'ok'):
+            # A replay failure is a grader problem, never the candidate's: stop so the task is UNKNOWN, not FAIL.
+            raise RuntimeError(f'Output replay through testing_util failed: {judged!r}')
+        raw = [-1 if statuses[i] != 'ok' else judged[i] for i in range(len(statuses))]  # -1: runtime error/time limit
+    else:
+        raw = testing_util.run_test(problem={"input_output": io_spec}, test=payload["candidate"], debug=False)
     # The original APPS evaluator returns booleans, -1 (runtime/timeout),
     # and -2 (compile error). Never treat negative codes as truthy.
     result = []
@@ -1664,7 +1781,8 @@ def main():
             result.append(int(value))
         else:
             raise ValueError(f"Unexpected APPS result: {value!r}")
-    Path(sys.argv[3]).write_text(json.dumps({'results':result,'runtime_backend':runtime_backend}), encoding='utf-8')
+    Path(result_path).write_text(json.dumps({'results': result, 'runtime_backend': runtime_backend, **extra}),
+                                 encoding='utf-8')
 
 if __name__ == '__main__':
     try:
@@ -1674,9 +1792,11 @@ if __name__ == '__main__':
         sys.exit(1)
 """
 
-    def run_apps_tests(candidate, task, role='candidate'):
-        """Original APPS evaluator, executed in a separate process.
+    def run_apps_tests(candidate, task, role='candidate', runner=None):
+        """APPS tests for one program, executed in a separate worker process. Standard-input programs run
+    judge-style (runner='process', default) or in the original APPS in-process harness (runner='inprocess').
     Subprocess is NOT a sandbox. Only run in an isolated environment."""
+        runner = runner or GRADING_STDIN_RUNNER
         if not candidate.strip():
             return False, 'NoCompletionError', 'candidate', 'Empty response'
         # A demonstrably invalid Python candidate is a known failure, not an infrastructure failure.
@@ -1686,9 +1806,9 @@ if __name__ == '__main__':
         diagnostic_dir = LOG_DIR / 'grader_workers'
         diagnostic_dir.mkdir(exist_ok=True)
         tag = hashlib.sha256((str(task['task_id']) + role + candidate).encode()).hexdigest()[:12]
-        log_path = diagnostic_dir / f'{tag}_{role}_{uuid.uuid4().hex[:8]}.json'
+        log_path = diagnostic_dir / f'{tag}_{role}_{runner}_{uuid.uuid4().hex[:8]}.json'
         diag = {'task_id':str(task['task_id']), 'role':role, 'python':sys.executable,
-                'platform':platform.platform()}
+                'platform':platform.platform(), 'stdin_runner':runner}
         def finish(value, kind, where, details):
             diag.update(status=value, error_type=kind, failure_location=where, details=details)
             log_path.write_text(json.dumps(diag, indent=2, default=str), encoding='utf-8')
@@ -1707,14 +1827,16 @@ if __name__ == '__main__':
             grader_python = os.environ.get('APPS_GRADER_PYTHON', sys.executable)
             diag['python'] = grader_python
             cmd = [grader_python, '-B', '-u', str(worker), str(EVALUATOR_DIR.resolve()),
-                   str(payload), str(result_path), str(GRADING_TIMEOUT_SECONDS)]
+                   str(payload), str(result_path), str(GRADING_TIMEOUT_SECONDS),
+                   str(runner), str(GRADING_PROCESS_GRACE_SECONDS)]
             timed_out = False
             try:
                 with (temp/'stdout.log').open('wb') as stdout, (temp/'stderr.log').open('wb') as stderr:
                     proc = subprocess.Popen(cmd, cwd=str(temp), stdin=subprocess.DEVNULL,
                         stdout=stdout, stderr=stderr, start_new_session=(os.name=='posix'), env=worker_env)
                     try:
-                        proc.wait(timeout=max(GRADING_PROCESS_TIMEOUT_SECONDS, GRADING_TIMEOUT_SECONDS*(len(task["tests"])+2)+15))
+                        per_case = GRADING_TIMEOUT_SECONDS + (GRADING_PROCESS_GRACE_SECONDS if runner == 'process' else 0)
+                        proc.wait(timeout=max(GRADING_PROCESS_TIMEOUT_SECONDS, per_case*(len(task["tests"])+2)+15))
                     except subprocess.TimeoutExpired:
                         timed_out = True
                         if os.name == 'nt':
@@ -1744,6 +1866,8 @@ if __name__ == '__main__':
             try:
                 worker_result = json.loads(result_path.read_text(encoding='utf-8'))
                 diag['runtime_backend'] = worker_result['runtime_backend']
+                diag['case_status'] = worker_result.get('case_status')
+                diag['stderr_tail'] = worker_result.get('stderr_tail')
                 result = worker_result['results']
                 if not isinstance(result,list) or not result or any(type(x) not in (int,bool) or x not in (-2,-1,0,1) for x in result):
                     raise ValueError('Unexpected APPS test result')
@@ -1781,7 +1905,24 @@ if __name__ == '__main__':
             ('stdin', {'task_id':'preflight_stdin','input_output':{'inputs':['2 3\n','-1 1\n'],'outputs':['5\n','0\n']},'tests':[None,None]}, 'a,b=map(int,input().split())\nprint(a+b)', 'print(42)'),
             ('main_guard', {'task_id':'preflight_main_guard','input_output':{'inputs':['2 3\n'],'outputs':['5\n']},'tests':[None]}, 'def main():\n    a,b=map(int,input().split())\n    print(a+b)\nif __name__ == "__main__":\n    main()', 'def main():\n    print(42)\nif __name__ == "__main__":\n    main()'),
         ]
-        previous_refs = {x['task_id']:x for x in saved_records(OUT/'grader_preflight.csv') if x.get('role')=='reference'} if RESUME else {}
+        if GRADING_STDIN_RUNNER == 'process':
+            # Correct programs that the original in-process harness fails; the judge-style runner must pass them,
+            # still reject wrong output, and enforce the time limit.
+            two = {'inputs':['2 3\n','-1 1\n'],'outputs':['5\n','0\n']}
+            checks += [
+                ('stdin_exit', {'task_id':'preflight_stdin_exit','input_output':two,'tests':[None,None]},
+                 'a,b=map(int,input().split())\nprint(a+b)\nexit()', 'print(42)\nexit()'),
+                ('stdin_buffer', {'task_id':'preflight_stdin_buffer','input_output':two,'tests':[None,None]},
+                 'import sys\nfor line in sys.stdin.buffer.read().decode().splitlines():\n    a,b=map(int,line.split())\n    print(a+b)',
+                 'import sys\nsys.stdin.buffer.read()\nprint(42)'),
+                ('stdin_global', {'task_id':'preflight_stdin_global','input_output':two,'tests':[None,None]},
+                 'total=0\ndef add(x):\n    global total\n    total+=x\nfor v in map(int,input().split()):\n    add(v)\nprint(total)',
+                 'print(42)'),
+                ('stdin_time_limit', {'task_id':'preflight_stdin_time_limit','input_output':{'inputs':['2 3\n'],'outputs':['5\n']},'tests':[None]},
+                 'a,b=map(int,input().split())\nprint(a+b)', 'while True:\n    pass'),
+            ]
+        previous_refs = {x['task_id']:x for x in saved_records(OUT/'grader_preflight.csv') if x.get('role')=='reference'
+                         and x.get('stdin_runner', 'inprocess') == GRADING_STDIN_RUNNER} if RESUME else {}
         reference_rows=[]
         for label,task,good,bad in checks:
             for role,code,want in [('positive',good,True),('negative',bad,False)]:
@@ -1790,7 +1931,8 @@ if __name__ == '__main__':
         ready=all(r['status'] is r['expected'] for r in reference_rows)
         # Machine-level cache shared by all models: same machine, grader, evaluator and timeouts only.
         grader_id = hashlib.sha256((str(EVALUATOR_DIR.resolve()) + '|' +
-                                    os.environ.get('APPS_GRADER_PYTHON', sys.executable)).encode()).hexdigest()[:10]
+                                    os.environ.get('APPS_GRADER_PYTHON', sys.executable) + '|' + GRADING_STDIN_RUNNER
+                                    + '|' + str(GRADING_PROCESS_GRACE_SECONDS)).encode()).hexdigest()[:10]
         shared_path = ROOT/'reference_validation_cache'/(
             re.sub(r'[^A-Za-z0-9_.-]+', '_', f'{platform.node()}_{platform.system()}')
             + f'_grader{grader_id}_case{GRADING_TIMEOUT_SECONDS}s_proc{GRADING_PROCESS_TIMEOUT_SECONDS}s.csv')
@@ -1820,7 +1962,7 @@ if __name__ == '__main__':
                 else:
                     result=(None,'MISSING_REFERENCE','reference','Released APPS input/output tests will be used without canonical validation.')
                 REFERENCE_VALIDATION_CACHE[tid]=result
-                reference_rows.append(dict(task_id=tid,role='reference',status=result[0],expected=True,error_type=result[1],details=result[3],complexity_level=task['complexity_level']))
+                reference_rows.append(dict(task_id=tid,role='reference',status=result[0],expected=True,error_type=result[1],details=result[3],complexity_level=task['complexity_level'],stdin_runner=GRADING_STDIN_RUNNER))
                 if len(REFERENCE_VALIDATION_CACHE)%25==0:
                     atomic_frame(pd.DataFrame(reference_rows), OUT/'grader_preflight.csv')
                     save_shared()
@@ -1832,8 +1974,17 @@ if __name__ == '__main__':
             ready=(valid+no_ref)>0
             print(f'Validated references: {valid}/{len(tasks)}; missing references: {no_ref}; failed references remain UNKNOWN.',flush=True)
         atomic_frame(pd.DataFrame(reference_rows), OUT/'grader_preflight.csv')
-        print('APPS grader preflight (function/class/stdin/main guard):',ready,flush=True)
+        print(f'APPS grader preflight ({len(checks)} interface checks; stdin runner={GRADING_STDIN_RUNNER}):',ready,flush=True)
         return ready
+
+    # Constructs the original in-process APPS harness mishandles (recorded per candidate, whatever the runner).
+    IO_CONSTRUCTS = {'exit_or_quit': r'(?<![\w.])(?:exit|quit)\s*\(', 'stdin_buffer': r'stdin\.buffer',
+                     'global_statement': r'^\s*global\s+\w', 'from_sys_import_stdio': r'^\s*from\s+sys\s+import\s+[^\n]*\b(?:stdin|stdout)\b',
+                     'os_read_fd0': r'os\.read\(\s*0'}
+    def io_constructs(code):
+        found = [name for name, pattern in IO_CONSTRUCTS.items() if re.search(pattern, code, re.M)]
+        reads = bool(re.search(r'\binput\s*\(|sys\.stdin|\bstdin\b|open\(\s*0\b|os\.read\(\s*0|fileinput', code))
+        return ';'.join(found), reads
 
     def grade_official_locally(attempt_rows):
         """Evaluate generated solutions after generation; no retry, no re-measurement."""
@@ -1847,7 +1998,7 @@ if __name__ == '__main__':
         for old in prior:
             key=(old['task_id'],old['code_sha256'])
             if key in saved: raise ValueError('Duplicate saved grade')
-            for field in ('official_pass','raw_pass','reference_tests_pass','reference_available','sanitized_changed_code'):
+            for field in ('official_pass','raw_pass','reference_tests_pass','reference_available','sanitized_changed_code','inprocess_pass','reads_stdin'):
                 if field in old: old[field]=parse_pass(old[field])
             for field in ('complexity','tests_expected'):
                 if field in old: old[field]=int(old[field])
@@ -1879,12 +2030,22 @@ if __name__ == '__main__':
                 raw = clean = (None, 'REFERENCE_TEST_FAILED:' + str(ref_error), 'reference', ref_diag)
                 sanitized_changed = False
             else:
-                log_event(f'START CANDIDATE GRADING task={task_id} timeout={GRADING_TIMEOUT_SECONDS}s', task['complexity_level'])
+                log_event(f'START CANDIDATE GRADING task={task_id} timeout={GRADING_TIMEOUT_SECONDS}s '
+                          f'runner={GRADING_STDIN_RUNNER if task["problem_type"] == "standard_input" else "call_based"}', task['complexity_level'])
                 raw = run_apps_tests(raw_code, task)
                 clean_code, sanitized_changed = (sanitize_code(raw_code) if SANITIZE_GENERATED_CODE
                                                  else (raw_code, False))
                 clean = run_apps_tests(clean_code, task) if sanitized_changed else raw
             final = clean if SANITIZE_GENERATED_CODE else raw
+            # The same candidate under the original in-process APPS harness, for comparison (standard-input tasks;
+            # call-based tasks always use that harness, so their result is the same).
+            if final[2] != 'official_test':
+                alt = (None, 'not_graded', None, '')
+            elif GRADING_ALSO_INPROCESS and task['problem_type'] == 'standard_input':
+                alt = run_apps_tests(raw_code, task, runner='inprocess')
+            else:
+                alt = final
+            constructs, reads_stdin = io_constructs(raw_code)
             outputs.append({
                 'task_id': task_id, 'code_sha256': sha,
                 'complexity': task['complexity'], 'complexity_level': task['complexity_level'], 'topic': task['topic'], 'problem_type': task['problem_type'],
@@ -1894,6 +2055,9 @@ if __name__ == '__main__':
                 'sanitized_changed_code': sanitized_changed,
                 'tests_expected': len(task['tests']),
                 'reference_available':task['reference_available'], 'reference_tests_pass': ref_pass, 'reference_test_diagnostic': ref_diag,
+                'stdin_runner': GRADING_STDIN_RUNNER if task['problem_type'] == 'standard_input' else 'call_based_inprocess',
+                'inprocess_pass': alt[0], 'inprocess_error_type': alt[1],
+                'io_constructs': constructs, 'reads_stdin': reads_stdin if task['problem_type'] == 'standard_input' else None,
             })
             label = 'PASS' if final[0] is True else 'FAIL' if final[0] is False else 'UNKNOWN (not scored)'
             level = task['complexity_level']
@@ -1902,8 +2066,11 @@ if __name__ == '__main__':
             correct = sum(r['official_pass'] is True for r in seen)
             planned = int(tasks['complexity_level'].eq(level).sum())
             rate = f'{100 * correct / known:.2f}% among graded' if known else 'unavailable'
+            alt_note = ('' if alt is final or alt[1] == 'not_graded' else
+                        ' | original APPS harness: ' + ('PASS' if alt[0] is True else 'FAIL' if alt[0] is False else 'UNKNOWN')
+                        + f' ({alt[1]})')
             log_event(f'GRADING {len(seen)}/{planned} task={task_id}: {label} '
-                      f'({final[1]}, {final[2]}); running Pass@1={rate} '
+                      f'({final[1]}, {final[2]}){alt_note}; running Pass@1={rate} '
                       f'({correct}/{len(seen)} scored; {known} known; {len(seen)-known} unknown not graded)', level)
             # Keep diagnostics even if testing is interrupted after this task.
             atomic_frame(pd.DataFrame(outputs), OFFICIAL_RESULTS_CSV)
@@ -1914,6 +2081,26 @@ if __name__ == '__main__':
         print(result_table.groupby(['error_type', 'failure_location']).size().to_string())
         flipped = int((result_table['raw_pass'].eq(False) & result_table['official_pass'].eq(True)).sum())
         print(f'Tasks that failed only because of the model\'s extra top-level code: {flipped}')
+        if len(result_table) and 'inprocess_pass' in result_table:
+            graded = result_table[result_table['official_pass'].map(parse_pass).isin([True, False])]
+            stdin_graded = graded[graded['problem_type'].eq('standard_input')]
+            if GRADING_STDIN_RUNNER == 'process' and GRADING_ALSO_INPROCESS and len(stdin_graded):
+                a = int(stdin_graded['official_pass'].map(parse_pass).eq(True).sum())
+                b = int(stdin_graded['inprocess_pass'].map(parse_pass).eq(True).sum())
+                print(f'\nSTDIN GRADER COMPARISON ({len(stdin_graded)} graded standard-input tasks): judge-style process '
+                      f'runner {a} pass; original in-process APPS harness {b} pass')
+                only = stdin_graded[stdin_graded['official_pass'].map(parse_pass).eq(True)
+                                    & ~stdin_graded['inprocess_pass'].map(parse_pass).eq(True)]
+                if len(only):
+                    print('  passed only judge-style (harness artifact in the original):', ', '.join(only['task_id'].astype(str)))
+            used = graded['io_constructs'].fillna('').astype(str).str.split(';').explode()
+            used = used[used != '']
+            if len(used):
+                print('I/O constructs the original APPS harness mishandles, in graded candidates:', used.value_counts().to_dict())
+            silent = stdin_graded[stdin_graded['reads_stdin'].map(parse_pass).eq(False)]
+            if len(silent):
+                print(f'Standard-input tasks whose code never reads stdin (e.g. a hard-coded example): {len(silent)} '
+                      f'({", ".join(silent["task_id"].astype(str))})')
         return result_table
 
 
@@ -1975,7 +2162,7 @@ if __name__ == '__main__':
         if str(run_ids[0]) != RUN_ID:
             raise ValueError(f'all_attempts.jsonl belongs to run {run_ids[0]}, but RUN_ID={RUN_ID}. '
                              'Set the RUN_ID environment variable to the original run ID.')
-        attempts = attempts.drop(columns=[c for c in ('official_pass', 'pass_at_1', 'correctness_unknown', 'scoring_policy') if c in attempts.columns])
+        attempts = attempts.drop(columns=[c for c in ('official_pass', 'pass_at_1', 'correctness_unknown', 'scoring_policy', 'inprocess_pass') if c in attempts.columns])
         print(f'IMPORT_RESULTS_ONLY: reloaded {len(attempts)} attempts from run {RUN_ID}; nothing regenerated.')
     else:
         load_model()
@@ -3740,12 +3927,15 @@ if __name__ == '__main__':
         if len(ungraded):
             print(f'\nUNGRADED TASKS ({len(ungraded)}) -> {(OUT/"ungraded_tasks.csv").resolve()}')
             print(ungraded.reindex(columns=ungraded_cols).to_string(index=False))
-        official = local_official[['task_id', 'code_sha256', 'official_pass']].copy()
+        official = local_official[['task_id', 'code_sha256', 'official_pass']
+                                  + (['inprocess_pass'] if 'inprocess_pass' in local_official else [])].copy()
     elif MODE=='replay':
         official = replay_grades
     else:
         raise RuntimeError('Mandatory APPS grading did not produce results.')
     official['official_pass'] = official['official_pass'].map(parse_pass)
+    if 'inprocess_pass' in official:
+        official['inprocess_pass'] = official['inprocess_pass'].map(parse_pass)
     attempts = attempts.merge(official, on=['task_id', 'code_sha256'], how='left', validate='many_to_one')
     # Keep unknown outcomes missing; report coverage and possible-score bounds.
     if MODE!='replay':
@@ -3811,6 +4001,7 @@ if __name__ == '__main__':
             'first_pass': parse_pass(first['official_pass']),
             'final_pass': parse_pass(final['official_pass']),
             'official_pass': parse_pass(final['official_pass']),
+            'inprocess_pass': parse_pass(final.get('inprocess_pass')),
             'correctness_unknown': bool(final['correctness_unknown']),
             'pass_at_1': final['pass_at_1'],
             'pass_at_1_percent_task': final['pass_at_1_percent_task'],
@@ -3866,6 +4057,11 @@ if __name__ == '__main__':
         strict_pct = 100*correct/n if n and known == n else np.nan
         exclude_pct = 100*correct/known if known else np.nan
         as_fail_pct = 100*correct/n if n else np.nan
+        # The same graded tasks scored by the original in-process APPS harness (when it was also run).
+        if 'inprocess_pass' in group and known and group.loc[evaluated, 'inprocess_pass'].notna().any():
+            inproc_pct = 100*int(group.loc[evaluated, 'inprocess_pass'].map(parse_pass).eq(True).sum())/known
+        else:
+            inproc_pct = np.nan
         headline = {'strict': strict_pct, 'exclude_ungraded': exclude_pct,
                     'unknown_as_failure': as_fail_pct}[PASS_AT_1_POLICY]
         # Energy per correct solution uses the SAME task set as the headline Pass@1.
@@ -3882,6 +4078,7 @@ if __name__ == '__main__':
                   'pass_at_1_strict_percent': strict_pct,
                   'pass_at_1_exclude_ungraded_percent': exclude_pct,
                   'pass_at_1_unknown_as_failure_percent': as_fail_pct,
+                  'pass_at_1_original_apps_harness_percent': inproc_pct,
                   'pass_at_1_denominator': (known if PASS_AT_1_POLICY == 'exclude_ungraded' else n),
                   'evaluated_only_accuracy_percent': 100*correct/known if known else np.nan,
                   'failed_solutions': known-correct,
@@ -3937,7 +4134,7 @@ if __name__ == '__main__':
     save_level_records(sessions, 'session_results.csv')
     save_level_records(attempts, 'all_attempts.csv')
 
-    accuracy_columns = ['model', 'run_id', 'complexity_level', 'task_trials', 'officially_evaluated_solutions', 'verified_final_solutions', 'tasks_with_unknown_correctness', 'failed_solutions', 'known_failed_solutions', 'scored_solutions', 'accuracy_percent', 'pass_at_1_denominator', 'pass_at_1_strict_percent', 'pass_at_1_exclude_ungraded_percent', 'pass_at_1_unknown_as_failure_percent', 'pass_at_1_evaluated', 'all_tasks_officially_evaluated', 'evaluation_coverage_percent', 'evaluated_only_accuracy_percent','pass_at_1_lower_bound_percent','pass_at_1_upper_bound_percent','scoring_policy']
+    accuracy_columns = ['model', 'run_id', 'complexity_level', 'task_trials', 'officially_evaluated_solutions', 'verified_final_solutions', 'tasks_with_unknown_correctness', 'failed_solutions', 'known_failed_solutions', 'scored_solutions', 'accuracy_percent', 'pass_at_1_denominator', 'pass_at_1_strict_percent', 'pass_at_1_exclude_ungraded_percent', 'pass_at_1_unknown_as_failure_percent', 'pass_at_1_original_apps_harness_percent', 'pass_at_1_evaluated', 'all_tasks_officially_evaluated', 'evaluation_coverage_percent', 'evaluated_only_accuracy_percent','pass_at_1_lower_bound_percent','pass_at_1_upper_bound_percent','scoring_policy']
     accuracy_table = summary_table[accuracy_columns].copy()
     accuracy_table.to_csv(OUT / 'accuracy_summary.csv', index=False)
     accuracy_table.to_csv(LOG_DIR / 'accuracy_summary.csv', index=False)
@@ -3978,7 +4175,9 @@ if __name__ == '__main__':
         'selected_complexity_distribution': {int(k): int(v) for k, v in tasks.groupby('complexity').size().items()},
         'logging_directory': str(LOG_DIR.resolve()),
         'dataset_sha256': DATASET_SHA256, 'dataset_id': DATASET_ID, 'dataset_revision': DATASET_REVISION, 'dataset_split': 'test', 'complexity_levels': COMPLEXITY_LEVELS, 'max_tasks_total': MAX_TASKS,
-        'grader': 'APPS original testing_util.run_test, per-case timeout and outer watchdog',
+        'grader': GRADER_DESCRIPTION, 'grader_stdin_runner': GRADING_STDIN_RUNNER,
+        'grader_process_grace_seconds': GRADING_PROCESS_GRACE_SECONDS,
+        'grader_also_original_inprocess_harness': GRADING_ALSO_INPROCESS,
         'prompt_format': PROMPT_FORMAT,
         'repetitions': REPETITIONS, 'max_attempts': MAX_ATTEMPTS, 'evaluation_type': 'one-pass-Pass@1',
         'pass_at_1_policy': PASS_AT_1_POLICY,
@@ -3987,7 +4186,9 @@ if __name__ == '__main__':
         'local_test_timeout': GRADING_TIMEOUT_SECONDS,
         'grading_process_timeout': GRADING_PROCESS_TIMEOUT_SECONDS,
         'reference_tests_validated_when_available': VALIDATE_REFERENCE_TESTS,
-        'grader_runtime_backend':'types.ModuleType_compat_main_guard',
+        'grader_runtime_backend':('subprocess_per_case_stdin_file_apps_compare (standard input); '
+                                  'types.ModuleType_compat_main_guard (call-based)' if GRADING_STDIN_RUNNER == 'process'
+                                  else 'types.ModuleType_compat_main_guard'),
         'grader_main_guard_compatibility':True,
         'generated_code_sanitized': SANITIZE_GENERATED_CODE,
         'evaluator_git_revision': evaluator_revision,
@@ -4015,7 +4216,10 @@ if __name__ == '__main__':
                              'cpu_reported_power_cv': cpu_power_cv, 'diagnostics': metadata['diagnostics']})
             metadata = previous
     if local_official is not None:
-        metadata['grader'] = 'APPS original testing_util.run_test, per-case timeout and outer watchdog'
+        metadata['grader'] = GRADER_DESCRIPTION
+        metadata['grader_stdin_runner'] = GRADING_STDIN_RUNNER
+        metadata['grader_process_grace_seconds'] = GRADING_PROCESS_GRACE_SECONDS
+        metadata['grader_also_original_inprocess_harness'] = GRADING_ALSO_INPROCESS
         metadata['local_test_timeout'] = GRADING_TIMEOUT_SECONDS
         metadata['grading_process_timeout'] = GRADING_PROCESS_TIMEOUT_SECONDS
     metadata['mechanistic_interpretability']={'enabled':ENABLE_MI,'save_tensors':MI_SAVE_TENSORS,
@@ -4135,6 +4339,9 @@ if __name__ == '__main__':
         print(f'  exclude_ungraded   : {pct(summary["pass_at_1_exclude_ungraded_percent"])} ({verified_correct}/{n_evaluated})')
         print(f'  unknown_as_failure : {pct(summary["pass_at_1_unknown_as_failure_percent"])} ({verified_correct}/{len(sessions)})')
         print(f'  strict             : {pct(summary["pass_at_1_strict_percent"])}')
+        if pd.notna(summary.get('pass_at_1_original_apps_harness_percent', np.nan)):
+            print(f'  original in-process APPS harness, same graded tasks: '
+                  f'{pct(summary["pass_at_1_original_apps_harness_percent"])}')
         if not all_evaluated:
             print('  See ungraded_tasks.csv for why each ungraded task could not be scored.')
     if RESUME:
