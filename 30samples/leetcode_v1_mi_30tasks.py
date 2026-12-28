@@ -1,19 +1,10 @@
-# APPS v2.0, 30-TASK EXPERIMENT: 10 Beginner (introductory) + 10 Intermediate (interview) + 10 Advanced
-# (competition) problems from the APPS test split. With 30 tasks every analysis covers every task.
-# APPS_SAMPLING=first (default): the first 10 problems of each level by problem ID, which are also the first
-#   tasks of the 999-task run, so the two experiments share these 30 problems.
-# APPS_SAMPLING=random: 10 per level drawn at random with the fixed seed (42); same 30 on every machine.
-# Run under Linux/WSL2 with CUDA and official APPS grading.
-# Grading: standard-input programs run judge-style (APPS_STDIN_RUNNER=process, default): one real Python process
-# per test case with the input file on stdin, judged by APPS's own comparison rules. The original in-process
-# APPS harness fails some correct programs (exit()/quit(), sys.stdin.buffer, global variables, from sys import
-# stdin/stdout, os.read(0)); it is also run, as column inprocess_pass, so both Pass@1 values are reported.
-# v2.0 safe: every setting below is a DEFAULT; `export NAME=value` in the shell before running wins
-# (e.g. export APPS_MODE=regrade). Expensive analyses (circuits, probes, component energy) run on a
-# stratified subset (SUBSET_RANK: the three difficulty levels interleaved, seeded; saved to
-# task_subset_order.csv), never on "the first N" tasks, which would all be introductory. Component
-# energy has a per-task time budget and prints progress. Reference validation is shared across models.
-# Edit this array to add or remove models. Each runs in a fresh process.
+# LeetCodeDataset 30-task experiment, adapted from LeetCodeDataset v2.1.
+# 10 Easy, 10 Medium, 10 Hard; first by question_id, or seeded random.
+# Official eval_lcd.execution.check_correctness, whole-suite timeout (not per case).
+# Run only in a disposable, network-restricted Linux/WSL2 environment for grading.
+# LCD_STOP_AFTER_GRADING=1 stops before MI diagnostics; rerun to resume.
+# LCD_TASKS=30; separate output directory and run pointer from LeetCodeDataset/CodeEval.
+# LCD_DATASET_FILE=<path to .jsonl or .jsonl.gz> uses a local copy of the test split instead of the Hugging Face download.
 MODEL_IDS = [
     # Small models (~1.5B parameters)
     "Qwen/Qwen2.5-Coder-1.5B-Instruct",
@@ -25,9 +16,10 @@ MODEL_IDS = [
 import os
 # setdefault: a value exported in the shell before running takes priority over these defaults.
 _d = os.environ.setdefault
-_d("APPS_TASKS", "30")        # 10 per complexity level (Beginner / Intermediate / Advanced)
-_d("APPS_SAMPLING", "first")  # first | random (seeded); see the header
-_d("APPS_MODE", "collect")    # collect | regrade | replay | preflight | compare
+_d("LCD_TASKS", "30")        # 10 per complexity level (Beginner / Intermediate / Advanced)
+_d("LCD_SAMPLING", "first")  # first | random (seeded); see the header
+_d("LCD_TEST_TIMEOUT", "10")  # whole suite, official custom evaluation CLI default
+_d("LCD_MODE", "collect")    # collect | regrade | replay | preflight | compare
 
 # Mechanistic interpretability: all 30 tasks
 _d("MI_ABLATION", "1")
@@ -45,15 +37,15 @@ _d("COMPONENT_ENERGY_LAYERS", "sample")             # first, middle, last layer;
 _d("COMPONENT_ENERGY_REPEATS", "3")                 # 3 repeats give a spread (CV) per component
 _d("COMPONENT_ENERGY_PROJECTIONS", "0")
 _d("COMPONENT_ENERGY_BYPASS", "1")
-_d("COMPONENT_ENERGY_MAX_TOKENS", "4096")           # APPS prompt+answer is often >1024 tokens; 1024 skipped most replays
+_d("COMPONENT_ENERGY_MAX_TOKENS", "4096")           # LeetCodeDataset prompt+answer is often >1024 tokens; 1024 skipped most replays
 _d("COMPONENT_ENERGY_TASK_BUDGET_SECONDS", "900")   # stop profiling a task after 15 min; 0 = no limit
 
-# Low-VRAM mode for 6 GB GPUs (export APPS_LOW_VRAM=1). The model stays in fp16 and every number is computed
+# Low-VRAM mode for 6 GB GPUs (export LCD_LOW_VRAM=1). The model stays in fp16 and every number is computed
 # exactly as on a large GPU; only WHERE intermediate tensors are kept changes:
 #   * circuit activation caches are held in CPU RAM and copied back bit-for-bit when patched (slower, identical);
 #   * the fp32 attention fallback is off (fp32 weights alone need 5.4-7.1 GiB); affected tasks have no attention data;
 #   * the CUDA allocator uses expandable segments to reduce fragmentation (does not change results).
-if os.environ.get("APPS_LOW_VRAM", "0") == "1":
+if os.environ.get("LCD_LOW_VRAM", "0") == "1":
     _d("CIRCUIT_CACHE_DEVICE", "cpu")
     _d("MI_ATTENTION_FP32_FALLBACK", "0")
     _d("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
@@ -63,9 +55,9 @@ if os.environ.get("APPS_LOW_VRAM", "0") == "1":
 import os, sys, subprocess, uuid, time
 from pathlib import Path
 
-if __name__ == '__main__' and os.environ.get('APPS_MODEL_WORKER') != '1' \
-        and os.environ.get('APPS_MODE', '').lower() == 'compare':
-    # CROSS-PLATFORM COMPARISON (v8: use only comparable schema versions). (no model, no GPU): APPS_MODE=compare.
+if __name__ == '__main__' and os.environ.get('LCD_MODEL_WORKER') != '1' \
+        and os.environ.get('LCD_MODE', '').lower() == 'compare':
+    # CROSS-PLATFORM COMPARISON (v8: use only comparable schema versions). (no model, no GPU): LCD_MODE=compare.
     # Reads every run under <root>/gpu_telemetry_pilot/<GPU>/<model>/<run_id>/ and compares runs of the same model:
     #   * PW-MCC between SAE dictionaries trained with the same seed on different runs/platforms,
     #   * circuit agreement: Spearman of component effects and Jaccard overlap of the top-k components per task,
@@ -79,10 +71,10 @@ if __name__ == '__main__' and os.environ.get('APPS_MODEL_WORKER') != '1' \
     from scipy.optimize import linear_sum_assignment
     from scipy.stats import spearmanr
 
-    root = Path(os.environ.get('APPS_ROOT', str(Path.cwd()/'apps_2021'))).expanduser().resolve()
+    root = Path(os.environ.get('LCD_ROOT', str(Path.cwd()/'leetcode_2025'))).expanduser().resolve()
     pilot = root / 'gpu_telemetry_pilot'
     if not pilot.is_dir():
-        raise FileNotFoundError(f'No gpu_telemetry_pilot folder under {root}; set APPS_ROOT')
+        raise FileNotFoundError(f'No gpu_telemetry_pilot folder under {root}; set LCD_ROOT')
     wanted = {r.strip() for r in os.environ.get('COMPARE_RUN_IDS', '').split(',') if r.strip()}
     runs = [p for p in sorted(pilot.glob('*/*/*')) if p.is_dir() and (not wanted or p.name in wanted)]
     out_dir = root / 'cross_platform_compare' / _time.strftime('%Y%m%dT%H%M%S')
@@ -223,28 +215,27 @@ if __name__ == '__main__' and os.environ.get('APPS_MODEL_WORKER') != '1' \
     if circ_rows:
         print(pd.DataFrame(circ_rows).groupby(['model', 'same_gpu'])[['spearman_effect', 'jaccard_top5pct']].mean().round(4).to_string())
 
-elif __name__ == '__main__' and os.environ.get('APPS_MODEL_WORKER') != '1':
-    selected = os.environ.get('APPS_MODEL_ID')
+elif __name__ == '__main__' and os.environ.get('LCD_MODEL_WORKER') != '1':
+    selected = os.environ.get('LCD_MODEL_ID')
     models = [selected] if selected else MODEL_IDS
     if not models or len(set(models)) != len(models):
         raise ValueError('MODEL_IDS must contain unique model IDs')
-    mode = os.environ.get('APPS_MODE', 'collect').lower()
+    mode = os.environ.get('LCD_MODE', 'collect').lower()
     if mode in ('regrade', 'replay') and not selected:
-        raise ValueError('Set APPS_MODEL_ID and RUN_ID for regrade/replay')
+        raise ValueError('Set LCD_MODEL_ID and RUN_ID for regrade/replay')
     # Persistent batch ID; override RUN_ID to adopt an existing interrupted batch.
     import json
-    root = Path(os.environ.get('APPS_ROOT', str(Path.cwd()/'apps_2021'))).expanduser().resolve()
+    root = Path(os.environ.get('LCD_ROOT', str(Path.cwd()/'leetcode_2025'))).expanduser().resolve()
     root.mkdir(parents=True, exist_ok=True)
     # One pointer per task count: a 10-task pilot must not adopt the 999-task run (its manifest would not
     # match and the worker would stop). The 999 name is kept so an existing interrupted run is still found.
     # The sampling choice is part of the name, so switching first <-> random starts a new run instead of
     # silently resuming a run whose saved manifest holds the other 30 problems.
-    tasks_key = os.environ.get('APPS_TASKS', '10').strip()
-    sampling_key = os.environ.get('APPS_SAMPLING', 'first').strip().lower()
-    pointer = root / ('active_collect_run_first999.json' if tasks_key == '999' and sampling_key == 'first'
-                      else f'active_collect_run_tasks{tasks_key}_{sampling_key}.json')
+    tasks_key = os.environ.get('LCD_TASKS', '10').strip()
+    sampling_key = os.environ.get('LCD_SAMPLING', 'first').strip().lower()
+    pointer = root / f'active_collect_run_tasks{tasks_key}_{sampling_key}_v1.json'
     run_id = os.environ.get('RUN_ID')
-    if mode == 'collect' and not run_id and os.environ.get('APPS_NEW_RUN') != '1' and pointer.is_file():
+    if mode == 'collect' and not run_id and os.environ.get('LCD_NEW_RUN') != '1' and pointer.is_file():
         run_id = json.loads(pointer.read_text())['run_id']
     run_id = run_id or (time.strftime('%Y%m%dT%H%M%S') + '_' + uuid.uuid4().hex[:8])
     if mode == 'collect':
@@ -264,7 +255,7 @@ elif __name__ == '__main__' and os.environ.get('APPS_MODEL_WORKER') != '1':
         history = shell.history_manager.input_hist_raw
         index = shell.execution_count
         source = history[index] if index < len(history) else ''
-        if not source or '# APPS + mechanistic interpretability telemetry' not in source or 'MODEL_IDS = [' not in source:
+        if not source or '# LeetCodeDataset + mechanistic interpretability telemetry' not in source or 'MODEL_IDS = [' not in source:
             raise RuntimeError('Paste the entire updated code into one Jupyter cell and run it.')
         compile(source, '<apps notebook cell>', 'exec')
         workspace = tempfile.TemporaryDirectory(prefix='apps_worker_')
@@ -279,7 +270,7 @@ elif __name__ == '__main__' and os.environ.get('APPS_MODEL_WORKER') != '1':
         failed = []
         for model_id in models:
             env = os.environ.copy()
-            env.update(APPS_MODEL_WORKER='1', APPS_MODEL_ID=model_id, RUN_ID=run_id)
+            env.update(LCD_MODEL_WORKER='1', LCD_MODEL_ID=model_id, RUN_ID=run_id)
             print(f'\n=== Running {model_id} | {run_id} ===', flush=True)
             # One failing model no longer stops the others; rerunning the same command resumes it.
             code = subprocess.run([sys.executable, str(script_path)], env=env).returncode
@@ -291,12 +282,12 @@ elif __name__ == '__main__' and os.environ.get('APPS_MODEL_WORKER') != '1':
         sys.exit(1)
     print('All selected model runs completed:', run_id, flush=True)
 elif __name__ == '__main__':
-    # APPS + mechanistic interpretability telemetry (v1.2: timeout=fail, KV-cache size, idle baseline,
+    # LeetCodeDataset + mechanistic interpretability telemetry (v1.2: timeout=fail, KV-cache size, idle baseline,
     # nvmlDeviceGetSamples energy, logit lens, layer-skip ablation, eager attention replay; grading on Linux/macOS/WSL2)
     # Run in a disposable, network-restricted environment when grading generated code.
-    # APPS_MODE=collect (default), regrade (no model), replay (saved token IDs), preflight.
+    # LCD_MODE=collect (default), regrade (no model), replay (saved token IDs), preflight.
     # Set RUN_ID to the old folder name for regrade/replay. Use the same working directory.
-    # APPS_GRADE=required is mandatory (isolated Linux/macOS/WSL2 only).
+    # LCD_GRADE=required is mandatory (isolated Linux/macOS/WSL2 only).
     # On Windows use WSL2 for the complete experiment; native Windows is unsupported.
     import threading, contextlib
     import ast, gzip, hashlib, importlib.util, json, platform, re, shutil, subprocess, sys
@@ -333,13 +324,13 @@ elif __name__ == '__main__':
         display = print
 
     # ====================== SETTINGS =============================
-    MODEL_ID = os.environ.get('APPS_MODEL_ID', MODEL_IDS[0])
-    SCHEMA_VERSION = 'apps_v2_0_mi'
+    MODEL_ID = os.environ.get('LCD_MODEL_ID', MODEL_IDS[0])
+    SCHEMA_VERSION = 'lcd_v1_mi'
     # Set the RUN_ID environment variable to reuse an earlier run folder (needed for IMPORT_RESULTS_ONLY).
     RUN_ID = os.environ.get('RUN_ID') or (time.strftime('%Y%m%dT%H%M%S') + '_' + uuid.uuid4().hex[:8])
-    ROOT = Path(os.environ.get('APPS_ROOT', str(Path.cwd()/'apps_2021'))).expanduser().resolve()
+    ROOT = Path(os.environ.get('LCD_ROOT', str(Path.cwd()/'leetcode_2025'))).expanduser().resolve()
     ROOT.mkdir(parents=True, exist_ok=True)
-    print('APPS root:',ROOT,flush=True)
+    print('LeetCodeDataset root:',ROOT,flush=True)
     def gpu_folder_name():
         """Folder name for the GPU model, e.g. NVIDIA_GeForce_RTX_4070_Ti_SUPER. GPU_FOLDER overrides it."""
         override = os.environ.get('GPU_FOLDER')
@@ -353,7 +344,7 @@ elif __name__ == '__main__':
     GPU_FOLDER = gpu_folder_name()
     MODEL_FOLDER = MODEL_ID.split('/')[-1]
     OUT = ROOT / 'gpu_telemetry_pilot' / GPU_FOLDER / MODEL_FOLDER / RUN_ID
-    if not OUT.exists() and os.environ.get('RUN_ID') and not os.environ.get('GPU_FOLDER') and os.environ.get('APPS_MODE') in {'regrade','replay'}:
+    if not OUT.exists() and os.environ.get('RUN_ID') and not os.environ.get('GPU_FOLDER') and os.environ.get('LCD_MODE') in {'regrade','replay'}:
         # Regrade/replay on another machine (e.g. WSL2 or CPU-only): reuse the run's existing GPU folder.
         existing = sorted((ROOT / 'gpu_telemetry_pilot').glob(f'*/{MODEL_FOLDER}/{RUN_ID}'))
         if len(existing) == 1:
@@ -405,7 +396,7 @@ elif __name__ == '__main__':
 
     # True = do NOT regenerate or re-measure: reload all_attempts.csv from the previous run
     # and only (re)grade / import official results, then rebuild sessions/summary.
-    MODE = os.environ.get('APPS_MODE', 'collect').lower()
+    MODE = os.environ.get('LCD_MODE', 'collect').lower()
     RESUME = MODE == 'collect'
     if RESUME and (OUT/'collect_complete.json').is_file():
         print(f'SKIP completed model {MODEL_ID} | {RUN_ID}', flush=True)
@@ -438,7 +429,7 @@ elif __name__ == '__main__':
         return pd.read_csv(path, dtype=str, keep_default_na=False).to_dict('records')
 
     if MODE not in {'collect', 'regrade', 'replay', 'preflight'}:
-        raise ValueError('APPS_MODE must be collect, regrade, replay or preflight')
+        raise ValueError('LCD_MODE must be collect, regrade, replay or preflight')
     IMPORT_RESULTS_ONLY = MODE in {'regrade', 'replay'}
     if IMPORT_RESULTS_ONLY and not os.environ.get('RUN_ID'):
         raise ValueError('Set RUN_ID to the existing experiment folder name before importing')
@@ -459,13 +450,11 @@ elif __name__ == '__main__':
     CODE_EXTRACTION = os.environ.get('CODE_EXTRACTION', 'target_aware').lower()
     if CODE_EXTRACTION not in {'target_aware', 'first_block'}:
         raise ValueError('CODE_EXTRACTION must be target_aware or first_block')
-    # Set APPS_TASKS=0 for the full 5,000-problem test split.
-    # Default pilot: 10 problems (4 introductory, 3 interview, 3 competition).
-    requested_tasks = int(os.environ.get('APPS_TASKS', '10'))
-    if requested_tasks != 0 and not 3 <= requested_tasks <= 5000:
-        raise ValueError('APPS_TASKS must be 0 (full test set) or 3..5000')
-    MAX_TASKS = requested_tasks or 5000
-    SAMPLE_COUNTS = None  # derived from actual split sizes below
+    requested_tasks = int(os.environ.get('LCD_TASKS', '30'))
+    if requested_tasks != 30:
+        raise ValueError('This experiment requires exactly 30 tasks (10 per difficulty).')
+    MAX_TASKS = requested_tasks
+    SAMPLE_COUNTS = {1:10,2:10,3:10}
     MODEL_REVISION = os.environ.get("MODEL_REVISION", "main")
     # Some models (e.g. infly/OpenCoder) ship custom Python code on Hugging Face and need
     # trust_remote_code=True. It runs that repo's code locally, so it is ON only for models
@@ -498,19 +487,12 @@ elif __name__ == '__main__':
 
     MAX_ATTEMPTS = 1          # exactly ONE generated solution per task (Pass@1)
     # WARNING: local subprocesses do NOT safely isolate untrusted code.
-    GRADING_TIMEOUT_SECONDS = int(os.environ.get('APPS_TEST_TIMEOUT', '4'))  # per case
-    GRADING_PROCESS_TIMEOUT_SECONDS = int(os.environ.get('APPS_MIN_PROCESS_TIMEOUT', '70'))
-    # How standard-input programs are executed. 'process' (default): each test case runs as a real Python process
-    # with the input file on stdin, as on an online judge; outputs are judged with APPS's own comparison rules.
-    # 'inprocess': the original APPS harness (exec inside a mocked stdin), which marks some correct programs as
-    # failing: exit()/quit(), sys.stdin.buffer, global variables, `from sys import stdin/stdout`, os.read(0).
-    GRADING_STDIN_RUNNER = os.environ.get('APPS_STDIN_RUNNER', 'process').strip().lower()
-    if GRADING_STDIN_RUNNER not in {'process', 'inprocess'}:
-        raise ValueError('APPS_STDIN_RUNNER must be process or inprocess')
-    GRADING_PROCESS_GRACE_SECONDS = float(os.environ.get('APPS_PROCESS_GRACE_SECONDS', '1.0'))  # interpreter start-up per case
-    # Also grade every standard-input candidate with the original in-process harness (column inprocess_pass), so
-    # both numbers can be reported.
-    GRADING_ALSO_INPROCESS = GRADING_STDIN_RUNNER == 'process' and os.environ.get('APPS_ALSO_INPROCESS', '1') == '1'
+    GRADING_TIMEOUT_SECONDS = int(os.environ.get('LCD_TEST_TIMEOUT', '10'))
+    GRADING_PROCESS_TIMEOUT_SECONDS = int(os.environ.get('LCD_MIN_PROCESS_TIMEOUT', '70'))
+    GRADING_REFERENCE_LIMIT = 1
+    GRADING_STDIN_RUNNER = 'official_lcd_suite'  # legacy schema field, not an stdin runner
+    GRADING_PROCESS_GRACE_SECONDS = 1.0
+    GRADING_ALSO_INPROCESS = False
     # GPU idle power, measured once per model after warm-up, is subtracted to give energy above idle.
     IDLE_BASELINE_SECONDS = float(os.environ.get('IDLE_BASELINE_SECONDS', '10'))
     # Skip each decoder layer in turn (teacher-forced) for the first MI_ABLATION_TASK_LIMIT tasks.
@@ -575,12 +557,12 @@ elif __name__ == '__main__':
     # Optional reference GPU component_scores.csv. Ranking excludes the evaluated task ID.
     CIRCUIT_REFERENCE_SCORES = os.environ.get('CIRCUIT_REFERENCE_SCORES') or None
     CIRCUIT_RANDOM_REPEATS = int(os.environ.get('CIRCUIT_RANDOM_REPEATS', '3'))
-    # Where the clean/corrupted activation caches live: 'cuda' (fast) or 'cpu' (APPS_LOW_VRAM; saves ~1.3-1.7 GiB
+    # Where the clean/corrupted activation caches live: 'cuda' (fast) or 'cpu' (LCD_LOW_VRAM; saves ~1.3-1.7 GiB
     # of GPU memory on 4k-token tasks). Values are copied exactly, so results are identical either way.
     CIRCUIT_CACHE_DEVICE = os.environ.get('CIRCUIT_CACHE_DEVICE', 'cuda').strip().lower()
     if CIRCUIT_CACHE_DEVICE not in {'cuda', 'cpu'}:
         raise ValueError('CIRCUIT_CACHE_DEVICE must be cuda or cpu')
-    LOW_VRAM = os.environ.get('APPS_LOW_VRAM', '0') == '1'
+    LOW_VRAM = os.environ.get('LCD_LOW_VRAM', '0') == '1'
     if not CIRCUIT_PROPORTIONS or any(not 0 < p <= 1 for p in CIRCUIT_PROPORTIONS):
         raise ValueError('CIRCUIT_PROPORTIONS must contain values in (0,1]')
     if CIRCUIT_MIN_GAP <= 0 or CIRCUIT_RANDOM_REPEATS < 1:
@@ -634,30 +616,26 @@ elif __name__ == '__main__':
     DAME_CONTEXT_TOKENS = int(os.environ.get('DAME_CONTEXT_TOKENS', '12'))
     if min(GRADING_TIMEOUT_SECONDS,GRADING_PROCESS_TIMEOUT_SECONDS,MAX_NEW_TOKENS)<=0:
         raise ValueError('Timeouts and MAX_NEW_TOKENS must be positive')
-    TIMEOUT_MECHANISM = ('stdin: per-case process wall limit (case timeout + start-up grace); call-based: sigalrm per case; '
-                         'plus an outer watchdog' if GRADING_STDIN_RUNNER == 'process' else 'sigalrm_per_case_plus_process_watchdog')
-    GRADER_DESCRIPTION = ('APPS testing_util comparison rules; standard-input programs run as real Python processes, one per '
-                          'test case, with the case input as a file on stdin; call-based programs through testing_util.run_test'
-                          if GRADING_STDIN_RUNNER == 'process' else
-                          'APPS original testing_util.run_test (in-process, mocked stdin), per-case timeout and outer watchdog')
+    TIMEOUT_MECHANISM = 'official LCD whole-suite signal timeout plus worker watchdog'
+    GRADER_DESCRIPTION = 'eval_lcd.execution.check_correctness on dataset prompt + candidate + test + check(entry_point)'
     # Mandatory correctness grading (replay must reuse matching saved results).
-    GRADE_MODE = os.environ.get('APPS_GRADE', 'required').strip().lower()
+    GRADE_MODE = os.environ.get('LCD_GRADE', 'required').strip().lower()
     if GRADE_MODE != 'required':
-        raise ValueError('APPS_GRADE must be required; remove stale auto/off settings.')
+        raise ValueError('LCD_GRADE must be required; remove stale auto/off settings.')
     ENABLE_LOCAL_OFFICIAL_TESTS = MODE!='replay'
     GRADER_STATUS='pending' if ENABLE_LOCAL_OFFICIAL_TESTS else 'replay_existing_results'
     GRADER_SETUP_ERROR=None
 
     # Sanity-check the benchmark tests against their own reference solutions.
-    # Reference failure is UNKNOWN; tasks without a supplied reference are still graded against APPS tests.
+    # Reference failure is UNKNOWN; tasks without a supplied reference are still graded against LeetCodeDataset tests.
     VALIDATE_REFERENCE_TESTS = True
     # Reference validation depends on the task and this machine's grader, not on the model, so its results
     # are shared by all models (and later runs) on this machine instead of being recomputed per model.
     # Only definite results (pass/fail) are shared; grader errors and watchdog timeouts are retried.
-    REFERENCE_CACHE_SHARED = os.environ.get('APPS_SHARED_REFERENCE_CACHE', '1') == '1'
+    REFERENCE_CACHE_SHARED = os.environ.get('LCD_SHARED_REFERENCE_CACHE', '1') == '1'
     # Preserve whole candidate, including stdin/stdout and main guards.
     SANITIZE_GENERATED_CODE = False
-    PROMPT_FORMAT = 'apps_question_starter_io_contract'
+    PROMPT_FORMAT = 'lcd_question_starter_callable_v1'
     # Not used in one-pass evaluation (kept for schema compatibility).
     PUBLIC_GRADER_COMMAND = None
     PUBLIC_GRADER_TIMEOUT_S = 45
@@ -672,53 +650,64 @@ elif __name__ == '__main__':
     REGION = 'NOT_CONFIGURED'
     FACTOR_SOURCE = 'NOT_CONFIGURED'
 
-    # =================== APPS TEST SPLIT =========================
-    from datasets import load_dataset
-    DATASET_ID = 'metr-evals/apps'  # parquet mirror of original APPS
-    DATASET_REVISION = os.environ.get('APPS_DATASET_REVISION', 'main')
+    # =================== LeetCodeDataset TEST SPLIT =========================
+    from huggingface_hub import hf_hub_download
+    DATASET_ID = 'newfacade/LeetCodeDataset'
+    DATASET_REVISION = os.environ.get('LCD_DATASET_REVISION', '519e98243795db9b6be69faf6157663f2172ffbc')
     DATASET_URL = 'https://huggingface.co/datasets/' + DATASET_ID
-    LEVELS = {1: 'Beginner', 2: 'Intermediate', 3: 'Advanced'}
-    NATIVE_LEVELS = {'introductory': 1, 'interview': 2, 'competition': 3}
-    COMPLEXITY_LEVELS = [1, 2, 3]
-    ds = load_dataset(DATASET_ID, split='test', revision=DATASET_REVISION)
-    def parse_json_field(value, default):
-        if value is None or value == '':
-            return default
-        return json.loads(value) if isinstance(value, str) else value
-
+    LEVELS = {1:'Beginner',2:'Intermediate',3:'Advanced'}
+    NATIVE_LEVELS = {'easy':1,'medium':2,'hard':3}
+    COMPLEXITY_LEVELS = [1,2,3]
+    # LeetCode tasks are graded by calling Solution().method(...), not through stdin/stdout. The APPS wording
+    # ("follow the requested input/output contract") can push small models toward input()/print programs,
+    # which the official LeetCodeDataset harness always fails.
+    SYSTEM_MESSAGE = ('Solve the programming problem in Python by completing the given starter code. '
+                      'Keep the class and method signature exactly as given. Output only Python code.')
+    # LCD_DATASET_FILE may point to a local copy instead, e.g. the evaluator checkout's
+    # data/LeetCodeDataset-v0.3.1-test.jsonl.gz (same 228 problems); .jsonl or .jsonl.gz both work.
+    # DATASET_SHA256 below still verifies the content, so a different copy cannot slip in on regrade/replay.
+    dataset_path = os.environ.get('LCD_DATASET_FILE') or hf_hub_download(repo_id=DATASET_ID, repo_type='dataset', revision=DATASET_REVISION,
+                                   filename='LeetCodeDataset-test.jsonl')
+    dataset_path = Path(dataset_path).expanduser()
+    if not dataset_path.is_file():
+        raise FileNotFoundError(f'LeetCodeDataset file not found: {dataset_path}')
+    _raw = dataset_path.read_bytes()
+    if _raw[:2] == b'\x1f\x8b':  # gzip magic number, whatever the file is called
+        _raw = gzip.decompress(_raw)
+    ds = [json.loads(line) for line in _raw.decode('utf-8').splitlines() if line.strip()]
+    del _raw
     records = []
     for item in ds:
         difficulty = str(item['difficulty']).lower().strip()
         if difficulty not in NATIVE_LEVELS:
-            raise ValueError(f'Unexpected APPS difficulty: {difficulty}')
-        io = parse_json_field(item.get('input_output'), {})
-        if not isinstance(io, dict):
-            raise ValueError(f'Invalid tests for APPS {item["problem_id"]}')
-        inputs, outputs = io.get('inputs', []), io.get('outputs', [])
-        if not isinstance(inputs, list) or not isinstance(outputs, list) or len(inputs) != len(outputs) or not inputs:
-            raise ValueError(f'Missing or mismatched APPS tests: {item["problem_id"]}')
-        refs = parse_json_field(item.get('solutions'), [])
-        refs = [x for x in refs if isinstance(x, str) and x.strip()] if isinstance(refs, list) else []
+            raise ValueError(f'Unexpected difficulty: {difficulty}')
+        tid = str(item['task_id'])
+        entry = item['entry_point']
+        if not isinstance(item.get('prompt'),str):
+            raise ValueError(f'Invalid evaluator prefix for {tid}')
+        if not isinstance(entry,str) or not entry.strip() or not isinstance(item['test'],str) or not item['test'].strip():
+            raise ValueError(f'Missing evaluator entry/test for {tid}')
+        question = str(item['problem_description']).strip()
         starter = str(item.get('starter_code') or '').strip()
-        fn = io.get('fn_name')
-        question = str(item['question']).strip()
-        if fn:
-            contract = f'Implement the required callable {fn}. Preserve the starter signature/class when provided. Return the answer; do not read stdin.'
-        else:
-            contract = 'Write a complete Python program reading standard input and printing the required output to standard output.'
-        prompt = question + ('\n\nStarter code:\n' + starter if starter else '') + '\n\n' + contract + '\nInclude required imports. Output Python code only.'
-        records.append(dict(task_id=str(item['problem_id']), name=fn or '', problem=question,
-                            native_difficulty=difficulty, complexity=NATIVE_LEVELS[difficulty],
-                            complexity_level=LEVELS[NATIVE_LEVELS[difficulty]],
-                            topic='not_provided', problem_type='call_based' if fn else 'standard_input',
-                            input_output=io, tests=inputs, canonical_solution=refs[0] if refs else '',
-                            reference_available=bool(refs), source_url=item.get('url') or '', prompt=prompt))
+        reference = str(item.get('completion') or '')
+        # Never supply the evaluator tests, reference completion, or expected outputs to the model.
+        prompt = question + '\n\nStarter code:\n' + starter + ('\n\nImplement the required interface exactly as shown. '
+            'Return the requested result; do not read stdin or print examples. Include necessary imports. Output complete Python code only.')
+        # entry_point can be a Python expression; use the starter definition for extraction.
+        names = re.findall(r'^\s*(?:class|def)\s+(\w+)', starter, re.M)
+        name = names[0] if names else (entry if entry.isidentifier() else '')
+        records.append(dict(task_id=tid, question_id=int(item['question_id']), name=name, problem=question,
+            native_difficulty=difficulty, complexity=NATIVE_LEVELS[difficulty], complexity_level=LEVELS[NATIVE_LEVELS[difficulty]],
+            topic=';'.join(map(str,item['tags'])) if isinstance(item.get('tags'),list) else str(item.get('tags') or ''), problem_type='call_based',
+            lcd_problem={k:item[k] for k in ('task_id','prompt','test','entry_point')},
+            tests=[None], canonical_solution=reference, reference_available=bool(reference.strip()),
+            source_url='https://leetcode.com/problems/'+tid+'/', prompt=prompt))
     tasks = pd.DataFrame(records)
-    if len(tasks)!=5000 or not tasks['task_id'].is_unique:
-        raise ValueError(f'Expected 5,000 unique APPS test problems, got {len(tasks)}')
-    actual_distribution = {int(k):int(v) for k,v in tasks.groupby('complexity').size().items()}
-    if actual_distribution != {1:1000,2:3000,3:1000}:
-        raise ValueError(f'Unexpected APPS test difficulty distribution: {actual_distribution}')
+    if tasks.empty or not tasks['task_id'].is_unique:
+        raise ValueError('Empty or duplicate-task LeetCodeDataset test file')
+    actual_distribution={int(k):int(v) for k,v in tasks.groupby('complexity').size().items()}
+    if any(actual_distribution.get(k,0)<10 for k in COMPLEXITY_LEVELS):
+        raise ValueError(f'Need at least ten tasks per difficulty: {actual_distribution}')
     # Hash the exact benchmark content so another machine can verify the same data.
     digest = hashlib.sha256()
     for record in sorted(records,key=lambda r:r['task_id']):
@@ -727,7 +716,7 @@ elif __name__ == '__main__':
     if IMPORT_RESULTS_ONLY and (OUT/'metadata.json').is_file():
         prior = json.loads((OUT/'metadata.json').read_text(encoding='utf-8'))
         if prior.get('dataset_sha256') != DATASET_SHA256:
-            raise ValueError('APPS dataset content changed; use the original APPS_DATASET_REVISION before regrade/replay.')
+            raise ValueError('LeetCodeDataset dataset content changed; use the original LCD_DATASET_REVISION before regrade/replay.')
     tasks['task_sha256'] = [hashlib.sha256(json.dumps(r,sort_keys=True,ensure_ascii=False).encode('utf-8')).hexdigest() for r in records]
     del records, ds
 
@@ -748,7 +737,7 @@ elif __name__ == '__main__':
 
     save_complexity_distribution(tasks, 'dataset_complexity_summary.csv')
     tasks = tasks[tasks['complexity'].isin(COMPLEXITY_LEVELS)].sort_values(['complexity','task_id'])
-    manifest_override=os.environ.get('APPS_TASK_MANIFEST')
+    manifest_override=os.environ.get('LCD_TASK_MANIFEST')
     manifest_source=Path(manifest_override).expanduser().resolve() if manifest_override else None
     if IMPORT_RESULTS_ONLY or (RESUME and (OUT/'task_manifest.csv').is_file()):
         saved_manifest=OUT/'task_manifest.csv'
@@ -764,57 +753,55 @@ elif __name__ == '__main__':
             raise ValueError('Manifest must contain unique nonempty task_id values')
         task_ids=previous_manifest['task_id'].astype(str).tolist()
         if not IMPORT_RESULTS_ONLY and len(task_ids)!=MAX_TASKS:
-            raise ValueError(f'Manifest contains {len(task_ids)} tasks; requested {MAX_TASKS}. Set APPS_TASKS to match.')
+            raise ValueError(f'Manifest contains {len(task_ids)} tasks; requested {MAX_TASKS}. Set LCD_TASKS to match.')
         if missing_ids:=set(task_ids)-set(tasks['task_id']):
             raise ValueError(f'Task manifest IDs absent in benchmark: {sorted(missing_ids)}')
         tasks=tasks.set_index('task_id',drop=False).loc[task_ids].reset_index(drop=True)
         if 'task_sha256' in previous_manifest and previous_manifest['task_sha256'].tolist() != tasks['task_sha256'].tolist():
-            raise ValueError('Task content differs from manifest; use original APPS dataset revision.')
+            raise ValueError('Task content differs from manifest; use original LeetCodeDataset dataset revision.')
         MAX_TASKS=len(tasks)
         SAMPLE_COUNTS={int(k):int(v) for k,v in tasks.groupby('complexity').size().items()}
         print('Reusing exact task identities and order from:',manifest_source)
     else:
         if sum(SAMPLE_COUNTS.values()) != MAX_TASKS:
             raise ValueError(f'SAMPLE_COUNTS sums to {sum(SAMPLE_COUNTS.values())}, not MAX_TASKS={MAX_TASKS}')
-        APPS_SAMPLING = os.environ.get('APPS_SAMPLING', 'first').strip().lower()
-        if APPS_SAMPLING not in {'first', 'random'}:
-            raise ValueError('APPS_SAMPLING must be first or random')
-        if APPS_SAMPLING == 'first':
-            # Deterministic first tasks within each difficulty, ordered by numeric problem ID.
+        LCD_SAMPLING = os.environ.get('LCD_SAMPLING', 'first').strip().lower()
+        if LCD_SAMPLING not in {'first', 'random'}:
+            raise ValueError('LCD_SAMPLING must be first or random')
+        if LCD_SAMPLING == 'first':
+            # Deterministic first tasks within each difficulty, ordered by numeric question ID.
             groups = [tasks[tasks['complexity'] == level]
-                      .sort_values('task_id', key=lambda ids: ids.map(int))
+                      .sort_values(['question_id','task_id'])
                       .head(SAMPLE_COUNTS[level]) for level in COMPLEXITY_LEVELS]
         else:
-            # Seeded random draw within each difficulty (fixed SEED), then ordered by numeric problem ID.
+            # Seeded random draw within each difficulty (fixed SEED), then ordered by numeric question ID.
             groups = [tasks[tasks['complexity'] == level]
-                      .sort_values('task_id', key=lambda ids: ids.map(int))
+                      .sort_values(['question_id','task_id'])
                       .sample(n=SAMPLE_COUNTS[level], random_state=SEED)
-                      .sort_values('task_id', key=lambda ids: ids.map(int)) for level in COMPLEXITY_LEVELS]
+                      .sort_values(['question_id','task_id']) for level in COMPLEXITY_LEVELS]
         tasks = pd.concat(groups, ignore_index=True)
         assert len(tasks) == MAX_TASKS
     tasks = tasks.reset_index(drop=True)
     if tasks.empty:
         raise ValueError('No tasks selected; check COMPLEXITY_LEVELS and MAX_TASKS')
-    if MAX_TASKS == 999 and tasks.groupby('complexity').size().to_dict() != {1:333, 2:333, 3:333}:
-        raise ValueError('Expected exactly 333 tasks per complexity level for the 999-task experiment.')
-    if MAX_TASKS == 30 and tasks.groupby('complexity').size().to_dict() != {1:10, 2:10, 3:10}:
+    if MAX_TASKS != 30 or tasks.groupby('complexity').size().to_dict() != {1:10, 2:10, 3:10}:
         raise ValueError('Expected exactly 10 Beginner, 10 Intermediate and 10 Advanced tasks for the 30-task experiment.')
     save_complexity_distribution(tasks, 'selected_complexity_summary.csv')
-    benchmark_status = 'APPS_2021_test'
+    benchmark_status = 'LeetCodeDataset_test'
     benchmark_source = DATASET_URL
-    tasks[['task_id','complexity','complexity_level','native_difficulty','topic','problem_type','reference_available','source_url','task_sha256']].to_csv(OUT / 'task_manifest.csv', index=False)
+    tasks[['task_id','question_id','complexity','complexity_level','native_difficulty','topic','problem_type','reference_available','source_url','task_sha256']].to_csv(OUT / 'task_manifest.csv', index=False)
     print(tasks.groupby('complexity_level').size())
-    print('APPS tasks:', len(tasks))
+    print('LeetCodeDataset tasks:', len(tasks))
     # Stratified, seeded order for the expensive analyses (circuits, probes, component energy, ablations).
-    # tasks is sorted by difficulty, so "the first N" would all be introductory. Each level is shuffled
+    # tasks is sorted by difficulty, so "the first N" would all be easy. Each level is shuffled
     # (seeded) and the levels are interleaved in proportion to their size, so every prefix of SUBSET_RANK
-    # keeps the introductory/interview/competition mix. It depends only on the task IDs and SEED, so it is
+    # keeps the easy/medium/hard mix. It depends only on the task IDs and SEED, so it is
     # identical on every GPU and in replay/regrade. Written to its own file so task_manifest.csv (and the
     # manifest hash that compare mode matches runs on) stays exactly as before.
     _rng_subset = np.random.default_rng(SEED + 7)
     _keys = []
     for _lvl, _g in tasks.groupby('complexity', sort=True):
-        _ids = _rng_subset.permutation(np.array(sorted(_g['task_id'].astype(str), key=int)))
+        _ids = _rng_subset.permutation(np.array(sorted(_g['task_id'].astype(str))))
         _keys += [((j + 0.5) / len(_ids), int(_lvl), str(t)) for j, t in enumerate(_ids)]
     SUBSET_RANK = {t: i for i, (_, _, t) in enumerate(sorted(_keys))}
     pd.DataFrame({'task_id': list(SUBSET_RANK), 'subset_rank': list(SUBSET_RANK.values())}) \
@@ -822,7 +809,7 @@ elif __name__ == '__main__':
         .to_csv(OUT / 'task_subset_order.csv', index=False)
     # Reject changed experiment settings for checkpoints created by this version.
     settings = {k:v for k,v in globals().copy().items() if k.isupper() and k.startswith(('MI_', 'CE_', 'CIRCUIT_', 'PROBE_', 'SAE_', 'DAME_', 'GRADING_')) and k not in ('CE_PROFILE_ID', 'CE_PROGRESS_EVERY') and isinstance(v,(str,int,float,bool,list,tuple,type(None)))}
-    settings.update(model=MODEL_ID, revision=MODEL_REVISION, dataset=DATASET_SHA256,
+    settings.update(grader_revision='lcd_v1_official_suite', system_message=SYSTEM_MESSAGE, model=MODEL_ID, revision=MODEL_REVISION, dataset=DATASET_SHA256,
                     manifest=tasks['task_sha256'].tolist(), gpu=GPU_FOLDER,
                     max_new_tokens=MAX_NEW_TOKENS, seed=SEED, greedy_strict=GREEDY_STRICT,
                     code_extraction=CODE_EXTRACTION, pass_policy=PASS_AT_1_POLICY,
@@ -849,7 +836,7 @@ elif __name__ == '__main__':
             else:
                 raise ValueError(
                     f'Resume configuration changed: {", ".join(changed)}. Generation/grading settings must match the '
-                    f'saved run; use APPS_NEW_RUN=1 for a new run. To keep the generations and redo only the analyses '
+                    f'saved run; use LCD_NEW_RUN=1 for a new run. To keep the generations and redo only the analyses '
                     f'with new settings, first move diagnostics_checkpoint.jsonl, mi_replay/, component_energy/, '
                     f'circuits/, probes/, resume_v7_*.json and resume_component_profile.json out of {OUT}.')
         if not config_path.exists():
@@ -904,7 +891,7 @@ elif __name__ == '__main__':
             print(f'GPU memory: {total_gib:.1f} GiB total; fp16 weights {weights_gib:.2f} GiB; '
                   f'low-VRAM mode {"ON" if LOW_VRAM else "off"}; circuit caches on {CIRCUIT_CACHE_DEVICE}', flush=True)
             if total_gib < 7.5 and not LOW_VRAM:
-                log_event(f'This GPU has {total_gib:.1f} GiB. Set APPS_LOW_VRAM=1 (results unchanged) so circuit caches '
+                log_event(f'This GPU has {total_gib:.1f} GiB. Set LCD_LOW_VRAM=1 (results unchanged) so circuit caches '
                           'live in CPU RAM; otherwise long tasks may be skipped for lack of GPU memory.', 'MEMORY')
         # Fail before measurement if the new architecture cannot expose the
         # decoder hooks required by mechanistic replay.
@@ -1028,7 +1015,7 @@ elif __name__ == '__main__':
 
     def make_tracker(prefix, name):
         return EmissionsTracker(
-            project_name=f'qwen_apps_{prefix}', output_dir=str(RAW_DIR.resolve()),
+            project_name=f'qwen_lcd_{prefix}', output_dir=str(RAW_DIR.resolve()),
             output_file=name, save_to_file=True, measure_power_secs=MEASURE_POWER_SECS,
             tracking_mode='machine', pue=1.0, log_level='error')
 
@@ -1080,7 +1067,7 @@ elif __name__ == '__main__':
         return result, m
 
 
-    SYSTEM_MESSAGE = 'Solve the programming problem in Python. Follow the requested input/output contract. Output only Python code.'
+    # SYSTEM_MESSAGE is defined with the dataset prompts (LeetCode wording) and recorded in resume_config.json.
 
 
     def tokenize_prompt(prompt):
@@ -1144,6 +1131,11 @@ elif __name__ == '__main__':
                 if target.search(b) and _compiles(b):
                     return b, 'block_defining_target'
         if not target_name:
+            if CODE_EXTRACTION == 'target_aware':
+                reads = re.compile(r'\binput\s*\(|sys\.stdin|\bstdin\b|open\s*\(\s*0\b|os\.read\s*\(\s*0|fileinput')
+                for b in blocks:
+                    if _compiles(b) and reads.search(b):
+                        return b, 'compiling_stdin_program'
             for b in blocks:
                 if _compiles(b):
                     return b, 'first_compiling_program_block'
@@ -1647,338 +1639,96 @@ elif __name__ == '__main__':
 
 
     GRADER_WORKER = r"""
-import copy, json, os, signal, subprocess, sys, tempfile, traceback
+import json, sys
 from pathlib import Path
-
-# Standard-input programs are executed the way online judges run them: one real Python process per test
-# case, the case input as a real file on stdin, stdout captured from that process. exit()/quit(),
-# sys.stdin.buffer, global variables, `from sys import stdin/stdout` and fast I/O (os.read on fd 0) all
-# behave normally. The captured output is then judged with APPS's own comparison rules (testing_util.run_test
-# on a stand-in program that prints exactly that output), so the scoring rules are unchanged.
-# Destructive os/shutil/subprocess calls are disabled in the candidate process, as in APPS reliability_guard,
-# but exit()/quit() keep working. This is NOT a security sandbox.
-CANDIDATE_RUNNER = '''
-import os, runpy, shutil, subprocess, sys
-path = sys.argv[1]
-sys.argv = [path]
-for _name in ("kill", "killpg", "system", "putenv", "remove", "removedirs", "rmdir", "fchdir", "setuid",
-              "fork", "forkpty", "rename", "renames", "truncate", "replace", "unlink", "chroot"):
-    if hasattr(os, _name):
-        setattr(os, _name, None)
-shutil.rmtree = None
-shutil.move = None
-subprocess.Popen = None
-try:
-    runpy.run_path(path, run_name="__main__")
-except SystemExit:
-    pass  # as in the APPS harness: sys.exit()/exit()/quit() end the program normally
-'''
-
-def run_cases_as_processes(candidate, inputs, timeout, grace):
-    killpg = os.killpg  # kept: APPS run_test later disables os.killpg and subprocess.Popen in this process
-    statuses, outputs, errors = [], [], []
-    with tempfile.TemporaryDirectory(prefix='apps_case_') as d:
-        d = Path(d)
-        (d / 'candidate.py').write_text(candidate, encoding='utf-8')
-        (d / 'runner.py').write_text(CANDIDATE_RUNNER, encoding='utf-8')
-        env = {k: os.environ[k] for k in ('PATH', 'HOME', 'LANG', 'LC_ALL', 'TMPDIR', 'TEMP', 'TMP', 'SYSTEMROOT',
-                                          'VIRTUAL_ENV', 'CONDA_PREFIX', 'LD_LIBRARY_PATH') if k in os.environ}
-        env.update(OMP_NUM_THREADS='1', OPENBLAS_NUM_THREADS='1', MKL_NUM_THREADS='1')
-        for i, case_input in enumerate(inputs):
-            text = '\n'.join(case_input) if isinstance(case_input, list) else str(case_input)
-            in_path, out_path, err_path = d / f'in{i}.txt', d / f'out{i}.txt', d / f'err{i}.txt'
-            in_path.write_text(text, encoding='utf-8')
-            with in_path.open('rb') as fin, out_path.open('wb') as fout, err_path.open('wb') as ferr:
-                proc = subprocess.Popen([sys.executable, '-I', '-B', '-X', 'utf8', str(d / 'runner.py'),
-                                         str(d / 'candidate.py')], stdin=fin, stdout=fout, stderr=ferr,
-                                        cwd=str(d), env=env, start_new_session=True)
-                try:
-                    code = proc.wait(timeout=timeout + grace)
-                    status = 'ok' if code == 0 else f'exit_{code}'
-                except subprocess.TimeoutExpired:
-                    status = 'timeout'
-                finally:
-                    try:
-                        killpg(proc.pid, signal.SIGKILL)  # also ends anything the program started
-                    except (ProcessLookupError, PermissionError):
-                        pass
-                    proc.wait()
-            statuses.append(status)
-            outputs.append(out_path.read_text(encoding='utf-8', errors='replace'))
-            errors.append(err_path.read_text(encoding='utf-8', errors='replace')[-400:])
-    return statuses, outputs, errors
-
-def main():
-    evaluator_dir, payload_path, result_path = sys.argv[1], sys.argv[2], sys.argv[3]
-    timeout = int(sys.argv[4])
-    runner = sys.argv[5] if len(sys.argv) > 5 else 'inprocess'
-    grace = float(sys.argv[6]) if len(sys.argv) > 6 else 1.0
-    sys.path.insert(0, evaluator_dir)
-    payload = json.loads(Path(payload_path).read_text(encoding='utf-8'))
-    io_spec = payload["task"]["input_output"]
-    standard_input = not io_spec.get("fn_name")
-    use_processes = standard_input and runner == 'process'
-    runtime_backend = ("subprocess_per_case_stdin_file_apps_compare" if use_processes
-                       else "types.ModuleType_compat_main_guard")
-    extra = {}
-    if use_processes:
-        try:
-            compile(payload["candidate"], "<apps_candidate>", "exec")
-        except (SyntaxError, ValueError):
-            Path(result_path).write_text(json.dumps({'results': [-2], 'runtime_backend': runtime_backend}),
-                                         encoding='utf-8')
-            return
-        # Run every case BEFORE testing_util.run_test is called: its reliability_guard disables subprocesses here.
-        statuses, outputs, errors = run_cases_as_processes(payload["candidate"], io_spec["inputs"], timeout, grace)
-        extra = {'case_status': statuses, 'stderr_tail': [e for e in errors if e.strip()][:3]}
-    # APPS uses pyext only to construct a Python module from source.
-    # A deterministic ModuleType shim avoids version-dependent pyext behavior.
-    import types
-    shim = types.ModuleType("pyext")
-    class RuntimeModule:
-        @staticmethod
-        def from_string(name, doc, source):
-            mod = types.ModuleType(name, doc)
-            sys.modules[name] = mod
-            # The APPS evaluator wraps stdin programs in a function. Present
-            # __main__ to that function so a normal main guard is executed.
-            # Do not change the generated text or its code hash.
-            if standard_input:
-                mod.__dict__["__name__"] = "__main__"
-            exec(compile(source, "<apps_candidate>", "exec"), mod.__dict__)
-            return mod
-    shim.RuntimeModule = RuntimeModule
-    sys.modules["pyext"] = shim
-    import testing_util
-    import numpy as np
-    testing_util.timeout = timeout
-    if use_processes:
-        # APPS's own comparison rules, in ONE run_test call (its reliability_guard can run only once per process):
-        # a stand-in program that, case by case, prints exactly what the candidate printed for that case's input
-        # (outputs queued per input text, in case order, so repeated inputs keep their own outputs).
-        queued = {}
-        for i, case_input in enumerate(io_spec["inputs"]):
-            key = '\n'.join(case_input) if isinstance(case_input, list) else str(case_input)
-            queued.setdefault(key, []).append(outputs[i] if statuses[i] == 'ok' else '')
-        stand_in = ("import sys\n"
-                    "_q = sys.__dict__.setdefault('_apps_case_outputs', " + repr(queued) + ")\n"
-                    "sys.stdout.write(_q[sys.stdin.read()].pop(0))\n")
-        judged = testing_util.run_test(problem={"input_output": copy.deepcopy(io_spec)}, test=stand_in, debug=False)
-        if len(judged) != len(statuses) or any(judged[i] in (-1, -2) and not isinstance(judged[i], bool)
-                                               for i in range(len(statuses)) if statuses[i] == 'ok'):
-            # A replay failure is a grader problem, never the candidate's: stop so the task is UNKNOWN, not FAIL.
-            raise RuntimeError(f'Output replay through testing_util failed: {judged!r}')
-        raw = [-1 if statuses[i] != 'ok' else judged[i] for i in range(len(statuses))]  # -1: runtime error/time limit
-    else:
-        raw = testing_util.run_test(problem={"input_output": io_spec}, test=payload["candidate"], debug=False)
-    # The original APPS evaluator returns booleans, -1 (runtime/timeout),
-    # and -2 (compile error). Never treat negative codes as truthy.
-    result = []
-    for value in raw:
-        if isinstance(value, (bool, np.bool_)):
-            result.append(bool(value))
-        elif isinstance(value, (int, np.integer)) and int(value) in (-2,-1,0,1):
-            result.append(int(value))
-        else:
-            raise ValueError(f"Unexpected APPS result: {value!r}")
-    Path(result_path).write_text(json.dumps({'results': result, 'runtime_backend': runtime_backend, **extra}),
-                                 encoding='utf-8')
-
 if __name__ == '__main__':
-    try:
-        main()
-    except BaseException:
-        traceback.print_exc()
-        sys.exit(1)
+    sys.path.insert(0, sys.argv[1])
+    from eval_lcd.execution import check_correctness
+    payload=json.loads(Path(sys.argv[2]).read_text(encoding='utf-8'))
+    result=check_correctness(payload['problem'], payload['candidate'], float(sys.argv[4]))
+    Path(sys.argv[3]).write_text(json.dumps(result), encoding='utf-8')
 """
 
-    def run_apps_tests(candidate, task, role='candidate', runner=None):
-        """APPS tests for one program, executed in a separate worker process. Standard-input programs run
-    judge-style (runner='process', default) or in the original APPS in-process harness (runner='inprocess').
-    Subprocess is NOT a sandbox. Only run in an isolated environment."""
-        runner = runner or GRADING_STDIN_RUNNER
+    def run_lcd_tests(candidate, task, role='candidate', runner=None):
+        folder = LOG_DIR/'grader_workers'; folder.mkdir(exist_ok=True)
+        path = folder/f'{uuid.uuid4().hex}_{role}.json'
+        diag = dict(task_id=str(task['task_id']),role=role,timeout=GRADING_TIMEOUT_SECONDS)
+        def finish(passed, kind, where, details):
+            diag.update(status=passed,error_type=kind,failure_location=where,details=details)
+            atomic_json(diag,path)
+            return passed,kind,where,json.dumps(dict(diagnostic_file=str(path),details=details),default=str)
         if not candidate.strip():
-            return False, 'NoCompletionError', 'candidate', 'Empty response'
-        # A demonstrably invalid Python candidate is a known failure, not an infrastructure failure.
-        if role=='candidate':
-            try: compile(candidate,'<candidate>','exec')
-            except (SyntaxError,ValueError) as exc: return False,'SyntaxError','candidate',str(exc)
-        diagnostic_dir = LOG_DIR / 'grader_workers'
-        diagnostic_dir.mkdir(exist_ok=True)
-        tag = hashlib.sha256((str(task['task_id']) + role + candidate).encode()).hexdigest()[:12]
-        log_path = diagnostic_dir / f'{tag}_{role}_{runner}_{uuid.uuid4().hex[:8]}.json'
-        diag = {'task_id':str(task['task_id']), 'role':role, 'python':sys.executable,
-                'platform':platform.platform(), 'stdin_runner':runner}
-        def finish(value, kind, where, details):
-            diag.update(status=value, error_type=kind, failure_location=where, details=details)
-            log_path.write_text(json.dumps(diag, indent=2, default=str), encoding='utf-8')
-            return value, kind, where, json.dumps({'diagnostic_file':str(log_path), 'details':details}, default=str)
-        with tempfile.TemporaryDirectory(prefix='apps_', ignore_cleanup_errors=True) as temp:
-            temp = Path(temp)
-            payload, result_path, worker = temp/'input.json', temp/'result.json', temp/'worker.py'
-            payload.write_text(json.dumps({'candidate':candidate, 'task':task}, default=str), encoding='utf-8')
-            worker.write_text(GRADER_WORKER, encoding='utf-8')
-            # Keep platform/venv essentials, not API keys or arbitrary PYTHONPATH.
-            env_keys = ('PATH','SYSTEMROOT','SystemDrive','TEMP','TMP','USERPROFILE','COMSPEC',
-                        'WINDIR','HOME','LOCALAPPDATA','APPDATA','VIRTUAL_ENV','CONDA_PREFIX',
-                        'PATHEXT','LD_LIBRARY_PATH','LANG','LC_ALL')
-            worker_env = {k:os.environ[k] for k in env_keys if k in os.environ}
-            worker_env.update(PYTHONDONTWRITEBYTECODE='1', PYTHONIOENCODING='utf-8')
-            grader_python = os.environ.get('APPS_GRADER_PYTHON', sys.executable)
-            diag['python'] = grader_python
-            cmd = [grader_python, '-B', '-u', str(worker), str(EVALUATOR_DIR.resolve()),
-                   str(payload), str(result_path), str(GRADING_TIMEOUT_SECONDS),
-                   str(runner), str(GRADING_PROCESS_GRACE_SECONDS)]
-            timed_out = False
+            return finish(False,'NoCompletionError','candidate','Empty completion')
+        with tempfile.TemporaryDirectory(prefix='lcd_grade_') as d:
+            d=Path(d); worker=d/'worker.py'; payload=d/'payload.json'; output=d/'result.json'
+            worker.write_text(GRADER_WORKER,encoding='utf-8')
+            payload.write_text(json.dumps(dict(problem=task['lcd_problem'],candidate=candidate)),encoding='utf-8')
+            env={k:os.environ[k] for k in ('PATH','HOME','LANG','LC_ALL','TMPDIR','VIRTUAL_ENV','CONDA_PREFIX','LD_LIBRARY_PATH') if k in os.environ}
+            cmd=[os.environ.get('LCD_GRADER_PYTHON',sys.executable),'-B',str(worker),str(EVALUATOR_DIR.parent),str(payload),str(output),str(GRADING_TIMEOUT_SECONDS)]
             try:
-                with (temp/'stdout.log').open('wb') as stdout, (temp/'stderr.log').open('wb') as stderr:
-                    proc = subprocess.Popen(cmd, cwd=str(temp), stdin=subprocess.DEVNULL,
-                        stdout=stdout, stderr=stderr, start_new_session=(os.name=='posix'), env=worker_env)
+                with (d/'stdout').open('wb') as stdout, (d/'stderr').open('wb') as stderr:
+                    proc=subprocess.Popen(cmd,cwd=d,env=env,stdin=subprocess.DEVNULL,stdout=stdout,stderr=stderr,start_new_session=True)
                     try:
-                        per_case = GRADING_TIMEOUT_SECONDS + (GRADING_PROCESS_GRACE_SECONDS if runner == 'process' else 0)
-                        proc.wait(timeout=max(GRADING_PROCESS_TIMEOUT_SECONDS, per_case*(len(task["tests"])+2)+15))
+                        proc.wait(timeout=max(GRADING_PROCESS_TIMEOUT_SECONDS,GRADING_TIMEOUT_SECONDS+15))
                     except subprocess.TimeoutExpired:
-                        timed_out = True
-                        if os.name == 'nt':
-                            subprocess.run(['taskkill','/F','/T','/PID',str(proc.pid)], capture_output=True, check=False)
-                        else:
-                            try: os.killpg(proc.pid, signal.SIGKILL)
-                            except ProcessLookupError: pass
-                        if proc.poll() is None: proc.kill()
-                        proc.wait(timeout=10)
+                        return finish(None,'GraderWatchdogTimeout','grader','Outer watchdog expired')
                     finally:
-                        if os.name == 'posix':
-                            try: os.killpg(proc.pid, signal.SIGKILL)
-                            except ProcessLookupError: pass
-                diag.update(returncode=proc.returncode,
-                            stdout=(temp/'stdout.log').read_text(encoding='utf-8',errors='replace')[-20000:],
-                            stderr=(temp/'stderr.log').read_text(encoding='utf-8',errors='replace')[-20000:])
-            except (OSError, subprocess.TimeoutExpired) as exc:
+                        try: os.killpg(proc.pid,signal.SIGKILL)
+                        except ProcessLookupError: pass
+                        proc.wait()
+                if proc.returncode or not output.is_file():
+                    return finish(None,'GraderProcessError','grader',(d/'stderr').read_text(errors='replace')[-4000:])
+                result=json.loads(output.read_text(encoding='utf-8'))
+                if result.get('task_id')!=task['lcd_problem']['task_id'] or type(result.get('passed')) is not bool:
+                    return finish(None,'GraderResultError','grader',result)
+                message=str(result.get('result',''))
+                if result['passed'] and message=='passed': return finish(True,'PASS','official_test',result)
+                if message=='timed out': return finish(False,'TimeoutError','official_test',result)
+                if message.startswith('failed:'): return finish(False,'TestFailure','official_test',result)
+                return finish(None,'GraderResultError','grader',result)
+            except (OSError,ValueError,KeyError) as exc:
                 return finish(None,'GraderInfrastructureError','grader',str(exc))
-            if timed_out:
-                # Candidates are graded only after their reference passed (or with released tests when no
-                # reference exists), so exceeding the watchdog is the candidate's failure, not an unknown.
-                if role == 'candidate':
-                    return finish(False,'TimeoutError','official_test','Outer process watchdog expired')
-                return finish(None,'GradingWatchdogTimeout','grader','Outer process watchdog expired')
-            if proc.returncode != 0 or not result_path.exists():
-                return finish(None,'GraderProcessError','grader',diag['stderr'] or diag['stdout'])
-            try:
-                worker_result = json.loads(result_path.read_text(encoding='utf-8'))
-                diag['runtime_backend'] = worker_result['runtime_backend']
-                diag['case_status'] = worker_result.get('case_status')
-                diag['stderr_tail'] = worker_result.get('stderr_tail')
-                result = worker_result['results']
-                if not isinstance(result,list) or not result or any(type(x) not in (int,bool) or x not in (-2,-1,0,1) for x in result):
-                    raise ValueError('Unexpected APPS test result')
-                diag['raw_result'] = result
-            except (ValueError,TypeError,OSError,KeyError) as exc:
-                return finish(None,'GraderResultError','grader',str(exc))
-            if any(x == -2 for x in result):
-                return finish(False,'CompilationError','official_test',result)
-            if any(x == -1 for x in result):
-                return finish(False,'RuntimeErrorOrTimeout','official_test',result)
-            if any(x == 0 for x in result):
-                return finish(False,'WrongAnswer','official_test',result)
-            if len(result) != len(task['tests']):
-                return finish(None,'GraderTestCountMismatch','grader',result)
-            return finish(True,'PASS','official_test',result)
 
     REFERENCE_VALIDATION_CACHE = {}
-
-    def verify_grader_dependencies():
-        grader_python = os.environ.get('APPS_GRADER_PYTHON', sys.executable)
-        probe = subprocess.run(
-            [grader_python, '-B', '-c', 'import signal, numpy, sortedcontainers; assert hasattr(signal, "SIGALRM")'],
-            capture_output=True, text=True, timeout=30)
-        if probe.returncode != 0:
-            raise RuntimeError(f'APPS grader dependencies/platform unavailable in {grader_python!r}. '
-                               f'Use Linux/WSL2 and run "{grader_python}" -m pip install numpy sortedcontainers. '
-                               f'Details: {probe.stderr.strip()}')
-
     def grader_preflight():
-        """Validate both interfaces and every available reference before generation."""
-        verify_grader_dependencies()
-        checks = [
-            ('call', {'task_id':'preflight_call','input_output':{'fn_name':'add','inputs':[[2,3],[-1,1]],'outputs':[5,0]},'tests':[None,None]}, 'def add(a,b): return a+b', 'def add(a,b): return 42'),
-            ('class', {'task_id':'preflight_class','input_output':{'fn_name':'add','inputs':[[2,3]],'outputs':[5]},'tests':[None]}, 'class Solution:\n    def add(self,a,b): return a+b', 'class Solution:\n    def add(self,a,b): return 42'),
-            ('stdin', {'task_id':'preflight_stdin','input_output':{'inputs':['2 3\n','-1 1\n'],'outputs':['5\n','0\n']},'tests':[None,None]}, 'a,b=map(int,input().split())\nprint(a+b)', 'print(42)'),
-            ('main_guard', {'task_id':'preflight_main_guard','input_output':{'inputs':['2 3\n'],'outputs':['5\n']},'tests':[None]}, 'def main():\n    a,b=map(int,input().split())\n    print(a+b)\nif __name__ == "__main__":\n    main()', 'def main():\n    print(42)\nif __name__ == "__main__":\n    main()'),
-        ]
-        if GRADING_STDIN_RUNNER == 'process':
-            # Correct programs that the original in-process harness fails; the judge-style runner must pass them,
-            # still reject wrong output, and enforce the time limit.
-            two = {'inputs':['2 3\n','-1 1\n'],'outputs':['5\n','0\n']}
-            checks += [
-                ('stdin_exit', {'task_id':'preflight_stdin_exit','input_output':two,'tests':[None,None]},
-                 'a,b=map(int,input().split())\nprint(a+b)\nexit()', 'print(42)\nexit()'),
-                ('stdin_buffer', {'task_id':'preflight_stdin_buffer','input_output':two,'tests':[None,None]},
-                 'import sys\nfor line in sys.stdin.buffer.read().decode().splitlines():\n    a,b=map(int,line.split())\n    print(a+b)',
-                 'import sys\nsys.stdin.buffer.read()\nprint(42)'),
-                ('stdin_global', {'task_id':'preflight_stdin_global','input_output':two,'tests':[None,None]},
-                 'total=0\ndef add(x):\n    global total\n    total+=x\nfor v in map(int,input().split()):\n    add(v)\nprint(total)',
-                 'print(42)'),
-                ('stdin_time_limit', {'task_id':'preflight_stdin_time_limit','input_output':{'inputs':['2 3\n'],'outputs':['5\n']},'tests':[None]},
-                 'a,b=map(int,input().split())\nprint(a+b)', 'while True:\n    pass'),
-            ]
-        previous_refs = {x['task_id']:x for x in saved_records(OUT/'grader_preflight.csv') if x.get('role')=='reference'
-                         and x.get('stdin_runner', 'inprocess') == GRADING_STDIN_RUNNER} if RESUME else {}
-        reference_rows=[]
-        for label,task,good,bad in checks:
-            for role,code,want in [('positive',good,True),('negative',bad,False)]:
-                result=run_apps_tests(code,task,role='preflight_'+role)
-                reference_rows.append(dict(task_id=task['task_id'],role=role,status=result[0],expected=want,error_type=result[1],details=result[3]))
-        ready=all(r['status'] is r['expected'] for r in reference_rows)
-        # Machine-level cache shared by all models: same machine, grader, evaluator and timeouts only.
-        grader_id = hashlib.sha256((str(EVALUATOR_DIR.resolve()) + '|' +
-                                    os.environ.get('APPS_GRADER_PYTHON', sys.executable) + '|' + GRADING_STDIN_RUNNER
-                                    + '|' + str(GRADING_PROCESS_GRACE_SECONDS)).encode()).hexdigest()[:10]
-        shared_path = ROOT/'reference_validation_cache'/(
-            re.sub(r'[^A-Za-z0-9_.-]+', '_', f'{platform.node()}_{platform.system()}')
-            + f'_grader{grader_id}_case{GRADING_TIMEOUT_SECONDS}s_proc{GRADING_PROCESS_TIMEOUT_SECONDS}s.csv')
-        shared_refs = {}
-        if REFERENCE_CACHE_SHARED:
-            shared_path.parent.mkdir(parents=True, exist_ok=True)
-            shared_refs = {(str(x['task_id']), str(x['task_sha256'])): x for x in saved_records(shared_path)}
-        shared_hits = 0
-        def save_shared():
-            if REFERENCE_CACHE_SHARED and shared_refs:
-                atomic_frame(pd.DataFrame(list(shared_refs.values())), shared_path)
+        # Check official evaluator on a known passing and failing completion before real tasks.
+        sample=dict(task_id='preflight',lcd_problem=dict(task_id='preflight',prompt='',
+            test='def check(candidate):\n    assert candidate(2, 3) == 5',entry_point='add'))
+        rows=[]
+        for role,code,want in [('positive','def add(a,b): return a+b',True),('negative','def add(a,b): return 42',False)]:
+            r=run_lcd_tests(code,sample,role)
+            rows.append(dict(task_id='preflight',role=role,status=r[0],expected=want,error_type=r[1],details=r[3]))
+        ready=all(r['status'] is r['expected'] for r in rows)
+        # Cache successful reference checks only, keyed by evaluator, interpreter, timeout, and task hash.
+        identity=hashlib.sha256((str(EVALUATOR_DIR.resolve())+'|'+(EVALUATOR_DIR/'execution.py').read_text(encoding='utf-8')+'|'+os.environ.get('LCD_GRADER_PYTHON',sys.executable)+'|'+str(GRADING_TIMEOUT_SECONDS)+'|'+platform.platform()+'|'+platform.python_version()).encode()).hexdigest()
+        cache_path=ROOT/'reference_validation_cache'/f'{identity}.csv'; cache_path.parent.mkdir(exist_ok=True)
+        cache={r['task_sha256']:r for r in saved_records(cache_path)} if REFERENCE_CACHE_SHARED else {}
         if ready:
             for task in tasks.to_dict('records'):
-                tid=str(task['task_id']); tsha=str(task['task_sha256'])
-                if tid in previous_refs:
-                    old=previous_refs[tid]
-                    result=(parse_pass(old['status']),old['error_type'],'reference',old['details'])
-                elif (tid, tsha) in shared_refs:
-                    old=shared_refs[(tid, tsha)]
-                    result=(parse_pass(old['status']),old['error_type'],'reference',old['details'])
-                    shared_hits += 1
+                tid=task['task_id']; h=task['task_sha256']
+                if h in cache and parse_pass(cache[h]['status']) is True:
+                    r=(True,'PASS','reference',cache[h]['details'])
                 elif task['reference_available']:
-                    result=run_apps_tests(task['canonical_solution'],task,role='reference')
-                    if REFERENCE_CACHE_SHARED and result[0] is not None:   # share only definite pass/fail results
-                        shared_refs[(tid, tsha)] = dict(task_id=tid, task_sha256=tsha, status=result[0],
-                                                        error_type=result[1], details=result[3])
-                else:
-                    result=(None,'MISSING_REFERENCE','reference','Released APPS input/output tests will be used without canonical validation.')
-                REFERENCE_VALIDATION_CACHE[tid]=result
-                reference_rows.append(dict(task_id=tid,role='reference',status=result[0],expected=True,error_type=result[1],details=result[3],complexity_level=task['complexity_level'],stdin_runner=GRADING_STDIN_RUNNER))
-                if len(REFERENCE_VALIDATION_CACHE)%25==0:
-                    atomic_frame(pd.DataFrame(reference_rows), OUT/'grader_preflight.csv')
-                    save_shared()
-                    print(f'Reference validation: {len(REFERENCE_VALIDATION_CACHE)}/{len(tasks)} '
-                          f'({shared_hits} reused from {shared_path.name})',flush=True)
-            save_shared()
-            valid=sum(r[0] is True for r in REFERENCE_VALIDATION_CACHE.values())
-            no_ref=sum(r[1]=='MISSING_REFERENCE' for r in REFERENCE_VALIDATION_CACHE.values())
-            ready=(valid+no_ref)>0
-            print(f'Validated references: {valid}/{len(tasks)}; missing references: {no_ref}; failed references remain UNKNOWN.',flush=True)
-        atomic_frame(pd.DataFrame(reference_rows), OUT/'grader_preflight.csv')
-        print(f'APPS grader preflight ({len(checks)} interface checks; stdin runner={GRADING_STDIN_RUNNER}):',ready,flush=True)
+                    r=run_lcd_tests(task['canonical_solution'],task,'reference')
+                    if r[0] is True and REFERENCE_CACHE_SHARED:
+                        cache[h]=dict(task_sha256=h,status=True,details=r[3])
+                        atomic_frame(pd.DataFrame(list(cache.values())),cache_path)
+                else: r=(None,'MISSING_REFERENCE','reference','No canonical completion supplied')
+                REFERENCE_VALIDATION_CACHE[tid]=r
+                rows.append(dict(task_id=tid,role='reference',status=r[0],expected=True,error_type=r[1],details=r[3]))
+                print(f'Reference {tid}: {r[1]}',flush=True)
+                atomic_frame(pd.DataFrame(rows),OUT/'grader_preflight.csv')
+            ready=any(r[0] is True for r in REFERENCE_VALIDATION_CACHE.values())
+        atomic_frame(pd.DataFrame(rows),OUT/'grader_preflight.csv')
         return ready
 
-    # Constructs the original in-process APPS harness mishandles (recorded per candidate, whatever the runner).
-    IO_CONSTRUCTS = {'exit_or_quit': r'(?<![\w.])(?:exit|quit)\s*\(', 'stdin_buffer': r'stdin\.buffer',
+    # Constructs the secondary harness mishandles (recorded per candidate, whatever the runner).
+    # For LeetCodeDataset the official harness fails a correct Solution whose code also calls exit()/quit()/sys.exit(),
+    # reads stdin, or starts with `from __future__ import` (the dataset's import prefix is placed before it).
+    # Recorded so such output-format failures can be counted; the official verdict is kept.
+    IO_CONSTRUCTS = {'exit_or_quit': r'(?<![\w.])(?:exit|quit)\s*\(', 'sys_exit': r'\bsys\.exit\s*\(',
+                     'future_import': r'^\s*from\s+__future__\s+import\b',
+                     'stdin_buffer': r'stdin\.buffer',
                      'global_statement': r'^\s*global\s+\w', 'from_sys_import_stdio': r'^\s*from\s+sys\s+import\s+[^\n]*\b(?:stdin|stdout)\b',
                      'os_read_fd0': r'os\.read\(\s*0'}
     def io_constructs(code):
@@ -1989,7 +1739,7 @@ if __name__ == '__main__':
     def grade_official_locally(attempt_rows):
         """Evaluate generated solutions after generation; no retry, no re-measurement."""
         if not ENABLE_LOCAL_OFFICIAL_TESTS or not GRADE_READY:
-            raise RuntimeError('Required APPS correctness grader is not ready.')
+            raise RuntimeError('Required LeetCodeDataset correctness grader is not ready.')
         print('WARNING: locally executing generated AND reference code without a security sandbox.')
         tasks_by_id = {str(t['task_id']): t for t in tasks.to_dict('records')}
         outputs = []
@@ -2031,20 +1781,14 @@ if __name__ == '__main__':
                 sanitized_changed = False
             else:
                 log_event(f'START CANDIDATE GRADING task={task_id} timeout={GRADING_TIMEOUT_SECONDS}s '
-                          f'runner={GRADING_STDIN_RUNNER if task["problem_type"] == "standard_input" else "call_based"}', task['complexity_level'])
-                raw = run_apps_tests(raw_code, task)
+                          f'runner={GRADING_STDIN_RUNNER if task["problem_type"] == "standard_input" else "official_lcd_suite"}', task['complexity_level'])
+                raw = run_lcd_tests(raw_code, task)
                 clean_code, sanitized_changed = (sanitize_code(raw_code) if SANITIZE_GENERATED_CODE
                                                  else (raw_code, False))
-                clean = run_apps_tests(clean_code, task) if sanitized_changed else raw
+                clean = run_lcd_tests(clean_code, task) if sanitized_changed else raw
             final = clean if SANITIZE_GENERATED_CODE else raw
-            # The same candidate under the original in-process APPS harness, for comparison (standard-input tasks;
-            # call-based tasks always use that harness, so their result is the same).
-            if final[2] != 'official_test':
-                alt = (None, 'not_graded', None, '')
-            elif GRADING_ALSO_INPROCESS and task['problem_type'] == 'standard_input':
-                alt = run_apps_tests(raw_code, task, runner='inprocess')
-            else:
-                alt = final
+            # No secondary evaluator for this benchmark.
+            alt = (None, 'not_applicable', None, '')
             constructs, reads_stdin = io_constructs(raw_code)
             outputs.append({
                 'task_id': task_id, 'code_sha256': sha,
@@ -2053,11 +1797,12 @@ if __name__ == '__main__':
                 'failure_location': final[2], 'test_diagnostic': final[3],
                 'raw_pass': raw[0], 'raw_error_type': raw[1], 'raw_failure_location': raw[2],
                 'sanitized_changed_code': sanitized_changed,
-                'tests_expected': len(task['tests']),
+                'tests_expected': len(task['tests']), 'test_count_unit':'suite',
                 'reference_available':task['reference_available'], 'reference_tests_pass': ref_pass, 'reference_test_diagnostic': ref_diag,
-                'stdin_runner': GRADING_STDIN_RUNNER if task['problem_type'] == 'standard_input' else 'call_based_inprocess',
+                'stdin_runner': GRADING_STDIN_RUNNER if task['problem_type'] == 'standard_input' else 'official_lcd_suite',
                 'inprocess_pass': alt[0], 'inprocess_error_type': alt[1],
-                'io_constructs': constructs, 'reads_stdin': reads_stdin if task['problem_type'] == 'standard_input' else None,
+                # Recorded for every task: a LeetCode Solution that reads stdin fails the official harness.
+                'io_constructs': constructs, 'reads_stdin': reads_stdin,
             })
             label = 'PASS' if final[0] is True else 'FAIL' if final[0] is False else 'UNKNOWN (not scored)'
             level = task['complexity_level']
@@ -2066,60 +1811,58 @@ if __name__ == '__main__':
             correct = sum(r['official_pass'] is True for r in seen)
             planned = int(tasks['complexity_level'].eq(level).sum())
             rate = f'{100 * correct / known:.2f}% among graded' if known else 'unavailable'
-            alt_note = ('' if alt is final or alt[1] == 'not_graded' else
-                        ' | original APPS harness: ' + ('PASS' if alt[0] is True else 'FAIL' if alt[0] is False else 'UNKNOWN')
+            alt_note = ('' if alt is final or alt[1] in {'not_graded','not_applicable'} else
+                        ' | secondary harness: ' + ('PASS' if alt[0] is True else 'FAIL' if alt[0] is False else 'UNKNOWN')
                         + f' ({alt[1]})')
             log_event(f'GRADING {len(seen)}/{planned} task={task_id}: {label} '
                       f'({final[1]}, {final[2]}){alt_note}; running Pass@1={rate} '
-                      f'({correct}/{len(seen)} scored; {known} known; {len(seen)-known} unknown not graded)', level)
+                      f'({correct}/{known} correct among graded; {known} known; {len(seen)-known} unknown not graded)', level)
+            if final[0] is not True:
+                log_event(f'GRADING DETAIL task={task_id}: {str(final[3])[:2000]}', level)
             # Keep diagnostics even if testing is interrupted after this task.
             atomic_frame(pd.DataFrame(outputs), OFFICIAL_RESULTS_CSV)
             save_level_records(pd.DataFrame(outputs), 'official_test_results.csv')
         result_table = pd.DataFrame(outputs)
-        print('Saved APPS test results:', OFFICIAL_RESULTS_CSV.resolve())
+        print('Saved LeetCodeDataset test results:', OFFICIAL_RESULTS_CSV.resolve())
         print('\nFAILURE TYPES (error type, where it failed):')
         print(result_table.groupby(['error_type', 'failure_location']).size().to_string())
         flipped = int((result_table['raw_pass'].eq(False) & result_table['official_pass'].eq(True)).sum())
         print(f'Tasks that failed only because of the model\'s extra top-level code: {flipped}')
-        if len(result_table) and 'inprocess_pass' in result_table:
-            graded = result_table[result_table['official_pass'].map(parse_pass).isin([True, False])]
-            stdin_graded = graded[graded['problem_type'].eq('standard_input')]
-            if GRADING_STDIN_RUNNER == 'process' and GRADING_ALSO_INPROCESS and len(stdin_graded):
-                a = int(stdin_graded['official_pass'].map(parse_pass).eq(True).sum())
-                b = int(stdin_graded['inprocess_pass'].map(parse_pass).eq(True).sum())
-                print(f'\nSTDIN GRADER COMPARISON ({len(stdin_graded)} graded standard-input tasks): judge-style process '
-                      f'runner {a} pass; original in-process APPS harness {b} pass')
-                only = stdin_graded[stdin_graded['official_pass'].map(parse_pass).eq(True)
-                                    & ~stdin_graded['inprocess_pass'].map(parse_pass).eq(True)]
-                if len(only):
-                    print('  passed only judge-style (harness artifact in the original):', ', '.join(only['task_id'].astype(str)))
-            used = graded['io_constructs'].fillna('').astype(str).str.split(';').explode()
-            used = used[used != '']
-            if len(used):
-                print('I/O constructs the original APPS harness mishandles, in graded candidates:', used.value_counts().to_dict())
-            silent = stdin_graded[stdin_graded['reads_stdin'].map(parse_pass).eq(False)]
-            if len(silent):
-                print(f'Standard-input tasks whose code never reads stdin (e.g. a hard-coded example): {len(silent)} '
-                      f'({", ".join(silent["task_id"].astype(str))})')
+        failed = result_table[result_table['official_pass'].map(parse_pass).eq(False)]
+        if len(failed):
+            constructs = failed['io_constructs'] if 'io_constructs' in failed else pd.Series('', index=failed.index)
+            stdin = failed['reads_stdin'] if 'reads_stdin' in failed else pd.Series(None, index=failed.index, dtype=object)
+            fmt = (constructs.fillna('').astype(str).str.contains(r'exit_or_quit|sys_exit|future_import')
+                   | stdin.map(parse_pass).eq(True))
+            print(f'Failed solutions that also call exit()/sys.exit(), read stdin or use `from __future__` '
+                  f'(the official harness fails these whatever the algorithm): {int(fmt.sum())}/{len(failed)}')
         return result_table
 
 
-    EVALUATOR_DIR = Path(os.environ.get('APPS_EVALUATOR_DIR',str(ROOT/'apps_repo'/'eval'))).expanduser().resolve()
+    EVALUATOR_DIR = Path(os.environ.get('LCD_EVALUATOR_DIR',str(ROOT/'leetcode_repo'/'eval_lcd'))).expanduser().resolve()
     GRADE_READY=False
     if ENABLE_LOCAL_OFFICIAL_TESTS and MODE in {'collect','regrade','preflight'}:
         try:
             if os.name!='posix' or not hasattr(signal,'SIGALRM'):
-                raise RuntimeError('Mandatory APPS grading requires Linux/macOS/WSL2. Run the entire experiment in an isolated Linux environment with CUDA.')
-            entry=EVALUATOR_DIR/'testing_util.py'
+                raise RuntimeError('Mandatory LeetCodeDataset grading requires Linux/macOS/WSL2. Run the entire experiment in an isolated Linux environment with CUDA.')
+            entry=EVALUATOR_DIR/'execution.py'
             if not entry.is_file():
                 checkout=EVALUATOR_DIR.parent
                 if checkout.exists():
-                    raise FileNotFoundError(f'Existing APPS checkout incomplete: {entry}')
-                subprocess.check_call(['git','clone','https://github.com/hendrycks/apps.git',str(checkout)])
+                    raise FileNotFoundError(f'Existing LeetCodeDataset checkout incomplete: {entry}')
+                subprocess.check_call(['git','clone','https://github.com/newfacade/LeetCodeDataset.git',str(checkout)])
                 if not entry.is_file():
-                    raise FileNotFoundError(f'APPS testing_util.py missing: {entry}')
-            print('APPS evaluator:',entry,flush=True)
-            print('Grader Python:',os.environ.get('APPS_GRADER_PYTHON',sys.executable),flush=True)
+                    raise FileNotFoundError(f'LeetCodeDataset execution.py missing: {entry}')
+            evaluator_hash=hashlib.sha256(entry.read_bytes()).hexdigest()
+            provenance=OUT/'lcd_evaluator_provenance.json'
+            expected_hash=os.environ.get('LCD_EVALUATOR_SHA256')
+            if expected_hash and evaluator_hash != expected_hash:
+                raise ValueError('Official evaluator SHA256 differs from LCD_EVALUATOR_SHA256')
+            if RESUME and provenance.exists() and json.loads(provenance.read_text()).get('execution_sha256')!=evaluator_hash:
+                raise ValueError('Evaluator changed since this run began; use a new run.')
+            atomic_json({'execution_sha256':evaluator_hash},provenance)
+            print('LeetCodeDataset evaluator:',entry,flush=True)
+            print('Grader Python:',os.environ.get('LCD_GRADER_PYTHON',sys.executable),flush=True)
             print('WARNING: evaluator executes Python. Use an isolated disposable environment with networking disabled.',flush=True)
             GRADE_READY=bool(grader_preflight())
             GRADER_STATUS='preflight_passed' if GRADE_READY else 'preflight_failed'
@@ -2142,11 +1885,11 @@ if __name__ == '__main__':
         print('Preflight complete. No model generation performed.',flush=True)
         raise SystemExit(0 if GRADE_READY else 2)
     if MODE in {'collect','regrade'} and not GRADE_READY:
-        raise RuntimeError('Mandatory APPS grader preflight failed. No inference or regrading was performed. See grader_status.json and grader_preflight.csv.')
+        raise RuntimeError('Mandatory LeetCodeDataset grader preflight failed. No inference or regrading was performed. See grader_status.json and grader_preflight.csv.')
 
     if IMPORT_RESULTS_ONLY:
         if not (OUT / 'all_attempts.jsonl').is_file():
-            raise FileNotFoundError('Saved all_attempts.jsonl does not exist. Check RUN_ID and APPS_ROOT.')
+            raise FileNotFoundError('Saved all_attempts.jsonl does not exist. Check RUN_ID and LCD_ROOT.')
         attempts = pd.read_json(OUT / 'all_attempts.jsonl', lines=True, dtype={'task_id':str,'code':str,'code_sha256':str})
         attempts['code'] = attempts['code'].astype(str)
         attempts['task_id'] = attempts['task_id'].astype(str)
@@ -2156,6 +1899,10 @@ if __name__ == '__main__':
             raise ValueError('all_attempts.csv was generated with a different prompt format; '
                              'set IMPORT_RESULTS_ONLY=False and regenerate.')
         attempts['code_sha256'] = attempts['code_sha256'].astype(str).str.lower()
+        if MODE == 'regrade' and 'code_extraction_policy' in attempts.columns:
+            saved_policies = attempts['code_extraction_policy'].dropna().unique()
+            if len(saved_policies) == 1:
+                CODE_EXTRACTION = str(saved_policies[0])
         run_ids = attempts['run_id'].dropna().unique() if 'run_id' in attempts else []
         if len(run_ids) != 1:
             raise ValueError(f'all_attempts.csv should come from exactly one run; found run_ids {list(run_ids)}')
@@ -2178,20 +1925,35 @@ if __name__ == '__main__':
     if not attempts['model'].eq(MODEL_ID).all():
         raise ValueError('Stored model ID does not match configuration')
     if not attempts['task_id'].is_unique:
-        raise ValueError('Expected exactly one row for each selected APPS task.')
+        raise ValueError('Expected exactly one row for each selected LeetCodeDataset task.')
 
     def require_saved_grades(attempt_rows, results):
         expected=set(zip(attempt_rows['task_id'].astype(str),attempt_rows['code_sha256'].astype(str)))
         actual=set(zip(results['task_id'].astype(str),results['code_sha256'].astype(str)))
         if expected!=actual or len(results)!=len(attempt_rows):
-            raise ValueError('Replay requires matching saved grade records. Run APPS_MODE=regrade first.')
+            raise ValueError('Replay requires matching saved grade records. Run LCD_MODE=regrade first.')
         if not results['official_pass'].map(parse_pass).notna().any():
-            raise ValueError('Replay requires at least one known grade. Run APPS_MODE=regrade first.')
+            raise ValueError('Replay requires at least one known grade. Run LCD_MODE=regrade first.')
         return results
 
     replay_grades=None
     if MODE=='replay':
         replay_grades=require_saved_grades(attempts,load_code_keyed(OFFICIAL_RESULTS_CSV,['official_pass']))
+
+    early_official = None
+    if MODE in {'collect','regrade'}:
+        early_official = grade_official_locally(attempts)
+        early_rows = []
+        for label, group in [('Overall', early_official)] + list(early_official.groupby('complexity_level')):
+            known = group['official_pass'].map(parse_pass).dropna()
+            correct = int(known.eq(True).sum())
+            early_rows.append(dict(complexity_level=label, total=len(group), graded=len(known), correct=correct,
+                                   pass_at_1_graded_pct=100*correct/len(known) if len(known) else None,
+                                   coverage_pct=100*len(known)/len(group)))
+        atomic_frame(pd.DataFrame(early_rows), OUT/'early_accuracy_summary.csv')
+        if os.environ.get('LCD_STOP_AFTER_GRADING','0') == '1':
+            print('Stopped after grading; rerun without LCD_STOP_AFTER_GRADING to resume diagnostics.', flush=True)
+            raise SystemExit(0)
 
     # ===================== OFFLINE DIAGNOSTICS =====================
     # No CodeCarbon tracker is running here. No candidate is regenerated.
@@ -3845,28 +3607,9 @@ if __name__ == '__main__':
         if not required_diagnostics.issubset(attempts.columns):
             for col in required_diagnostics - set(attempts.columns):
                 attempts[col] = np.nan
-        # Optional: re-select code from the SAVED raw model output (no regeneration).
+        # Keep original candidate identity and linked diagnostic artifacts unchanged.
         if os.environ.get('REEXTRACT_CODE') == '1':
-            if 'raw_response' not in attempts.columns:
-                raise ValueError('REEXTRACT_CODE=1 needs raw_response in all_attempts.jsonl')
-            names = dict(zip(tasks['task_id'].astype(str), tasks['name']))
-            old_sha = attempts['code_sha256'].copy()
-            picked = [select_code(r, names.get(str(t))) for r, t in zip(attempts['raw_response'], attempts['task_id'])]
-            attempts['code'] = [c for c, _ in picked]
-            attempts['code_extraction'] = [m for _, m in picked]
-            attempts['code_extraction_policy'] = CODE_EXTRACTION
-            attempts['code_sha256'] = attempts['code'].map(code_hash)
-            attempts['syntax_valid'] = attempts['code'].map(_compiles)
-            changed = attempts['code_sha256'] != old_sha
-            # Structure metrics of the generated code must follow the newly selected code.
-            for idx in attempts.index[changed]:
-                for k, v in structure_metrics(str(attempts.at[idx, 'code']), 'generated').items():
-                    attempts.at[idx, k] = v
-                ref = attempts.at[idx, 'reference_loc'] if 'reference_loc' in attempts else np.nan
-                gen = attempts.at[idx, 'generated_loc']
-                attempts.at[idx, 'generated_reference_loc_ratio'] = gen/ref if pd.notna(gen) and pd.notna(ref) and ref > 0 else np.nan
-            print(f'REEXTRACT_CODE: code changed for {int(changed.sum())}/{len(attempts)} tasks '
-                  f'(policy={CODE_EXTRACTION}); structure metrics recomputed for those tasks.')
+            raise ValueError('Re-extraction changes code hashes and invalidates existing code-linked diagnostics. Use a new experiment; regrade preserves original candidates.')
         print('Reusing saved diagnostics; no model replay.')
         V7_STATUS = {'v7_status': 'skipped_in_regrade_mode'}
     else:
@@ -3911,8 +3654,8 @@ if __name__ == '__main__':
     save_level_records(attempts, 'all_attempts.csv')
     atomic_frame(attempts, OUT/'all_attempts.jsonl', jsonl=True)
 
-    # Local APPS test grading; runs AFTER all generation, never used for retries.
-    local_official = None if MODE == 'replay' else grade_official_locally(attempts)
+    # Collection grading already ran before diagnostics; regrade evaluates saved code only.
+    local_official = None if MODE == 'replay' else early_official
     if local_official is not None:
         executed_keys=set(zip(local_official.loc[local_official['raw_failure_location'].eq('official_test'),'task_id'],
                               local_official.loc[local_official['raw_failure_location'].eq('official_test'),'code_sha256']))
@@ -3932,7 +3675,7 @@ if __name__ == '__main__':
     elif MODE=='replay':
         official = replay_grades
     else:
-        raise RuntimeError('Mandatory APPS grading did not produce results.')
+        raise RuntimeError('Mandatory LeetCodeDataset grading did not produce results.')
     official['official_pass'] = official['official_pass'].map(parse_pass)
     if 'inprocess_pass' in official:
         official['inprocess_pass'] = official['inprocess_pass'].map(parse_pass)
@@ -4057,7 +3800,7 @@ if __name__ == '__main__':
         strict_pct = 100*correct/n if n and known == n else np.nan
         exclude_pct = 100*correct/known if known else np.nan
         as_fail_pct = 100*correct/n if n else np.nan
-        # The same graded tasks scored by the original in-process APPS harness (when it was also run).
+        # The same graded tasks scored by the secondary harness (when it was also run).
         if 'inprocess_pass' in group and known and group.loc[evaluated, 'inprocess_pass'].notna().any():
             inproc_pct = 100*int(group.loc[evaluated, 'inprocess_pass'].map(parse_pass).eq(True).sum())/known
         else:
@@ -4078,7 +3821,7 @@ if __name__ == '__main__':
                   'pass_at_1_strict_percent': strict_pct,
                   'pass_at_1_exclude_ungraded_percent': exclude_pct,
                   'pass_at_1_unknown_as_failure_percent': as_fail_pct,
-                  'pass_at_1_original_apps_harness_percent': inproc_pct,
+                  'pass_at_1_secondary_harness_percent': inproc_pct,
                   'pass_at_1_denominator': (known if PASS_AT_1_POLICY == 'exclude_ungraded' else n),
                   'evaluated_only_accuracy_percent': 100*correct/known if known else np.nan,
                   'failed_solutions': known-correct,
@@ -4134,7 +3877,7 @@ if __name__ == '__main__':
     save_level_records(sessions, 'session_results.csv')
     save_level_records(attempts, 'all_attempts.csv')
 
-    accuracy_columns = ['model', 'run_id', 'complexity_level', 'task_trials', 'officially_evaluated_solutions', 'verified_final_solutions', 'tasks_with_unknown_correctness', 'failed_solutions', 'known_failed_solutions', 'scored_solutions', 'accuracy_percent', 'pass_at_1_denominator', 'pass_at_1_strict_percent', 'pass_at_1_exclude_ungraded_percent', 'pass_at_1_unknown_as_failure_percent', 'pass_at_1_original_apps_harness_percent', 'pass_at_1_evaluated', 'all_tasks_officially_evaluated', 'evaluation_coverage_percent', 'evaluated_only_accuracy_percent','pass_at_1_lower_bound_percent','pass_at_1_upper_bound_percent','scoring_policy']
+    accuracy_columns = ['model', 'run_id', 'complexity_level', 'task_trials', 'officially_evaluated_solutions', 'verified_final_solutions', 'tasks_with_unknown_correctness', 'failed_solutions', 'known_failed_solutions', 'scored_solutions', 'accuracy_percent', 'pass_at_1_denominator', 'pass_at_1_strict_percent', 'pass_at_1_exclude_ungraded_percent', 'pass_at_1_unknown_as_failure_percent', 'pass_at_1_secondary_harness_percent', 'pass_at_1_evaluated', 'all_tasks_officially_evaluated', 'evaluation_coverage_percent', 'evaluated_only_accuracy_percent','pass_at_1_lower_bound_percent','pass_at_1_upper_bound_percent','scoring_policy']
     accuracy_table = summary_table[accuracy_columns].copy()
     accuracy_table.to_csv(OUT / 'accuracy_summary.csv', index=False)
     accuracy_table.to_csv(LOG_DIR / 'accuracy_summary.csv', index=False)
@@ -4167,8 +3910,8 @@ if __name__ == '__main__':
                         'estimator': 'MeanTokenEntropy', 'entropy_units': 'nats',
                         'replay': 'raw logits, exact workflow token IDs, EOS included if generated',
                         'energy_excluded': True,
-                        'sampling': ('seeded random (SEED) per difficulty' if os.environ.get('APPS_SAMPLING', 'first') == 'random'
-                                     else 'first N tasks per difficulty by numeric problem_id')
+                        'sampling': ('seeded random (SEED) per difficulty' if os.environ.get('LCD_SAMPLING', 'first') == 'random'
+                                     else 'first N tasks per difficulty by numeric question_id')
                                     + f'; {MAX_TASKS} tasks = {SAMPLE_COUNTS} per level (1 Beginner, 2 Intermediate, 3 Advanced); '
                                     'task identities fixed in task_manifest.csv'},
         'dataset_complexity_distribution': actual_distribution,
@@ -4186,10 +3929,8 @@ if __name__ == '__main__':
         'local_test_timeout': GRADING_TIMEOUT_SECONDS,
         'grading_process_timeout': GRADING_PROCESS_TIMEOUT_SECONDS,
         'reference_tests_validated_when_available': VALIDATE_REFERENCE_TESTS,
-        'grader_runtime_backend':('subprocess_per_case_stdin_file_apps_compare (standard input); '
-                                  'types.ModuleType_compat_main_guard (call-based)' if GRADING_STDIN_RUNNER == 'process'
-                                  else 'types.ModuleType_compat_main_guard'),
-        'grader_main_guard_compatibility':True,
+        'grader_runtime_backend':'official_lcd_check_correctness',
+        'grader_main_guard_compatibility':False,
         'generated_code_sanitized': SANITIZE_GENERATED_CODE,
         'evaluator_git_revision': evaluator_revision,
         'results_matched_by': 'task_id + code_sha256',
@@ -4222,6 +3963,8 @@ if __name__ == '__main__':
         metadata['grader_also_original_inprocess_harness'] = GRADING_ALSO_INPROCESS
         metadata['local_test_timeout'] = GRADING_TIMEOUT_SECONDS
         metadata['grading_process_timeout'] = GRADING_PROCESS_TIMEOUT_SECONDS
+        metadata['grader_revision'] = 'lcd_v1_official_suite'
+        metadata['reference_limit'] = GRADING_REFERENCE_LIMIT
     metadata['mechanistic_interpretability']={'enabled':ENABLE_MI,'save_tensors':MI_SAVE_TENSORS,
         'max_sampled_positions':MI_MAX_POSITIONS,'attention_enabled':MI_CAPTURE_ATTENTION,
         'ablation_enabled':MI_ENABLE_ABLATION,'replay_separate_from_energy':True,'replay_gpu':gpu_name,'replay_dtype':str(dtype),
@@ -4249,8 +3992,8 @@ if __name__ == '__main__':
     metadata['grade_mode']=GRADE_MODE
     metadata['grader_setup_error']=GRADER_SETUP_ERROR
     metadata['task_sample_source']=str(manifest_source) if manifest_source is not None else (
-        'seeded_random_per_difficulty' if os.environ.get('APPS_SAMPLING', 'first') == 'random'
-        else 'first_n_per_difficulty_by_problem_id')
+        'seeded_random_per_difficulty' if os.environ.get('LCD_SAMPLING', 'first') == 'random'
+        else 'first_n_per_difficulty_by_question_id')
     metadata['candidate_timeout_scored_as']='failure (TimeoutError)'
     metadata['idle_baseline']=dict(IDLE_BASELINE) if IDLE_BASELINE else None
     metadata['energy_methods']=['nvml_total_energy_counter','nvmlDeviceGetSamples_power_held_back_attribution',
@@ -4302,7 +4045,7 @@ if __name__ == '__main__':
                 'min_tokens': SAE_MIN_TOKENS, 'dame_protocol': 'adapted token-level; not exact paper reproduction'}}
     if MODE == 'regrade' and (BACKUP_DIR/'metadata.json').is_file():
         saved_meta = json.loads((BACKUP_DIR/'metadata.json').read_text(encoding='utf-8'))
-        for field in ('component_energy', 'v7_analyses', 'mechanistic_interpretability', 'mi_analysis_schema'):
+        for field in ('component_energy', 'v7_analyses', 'mechanistic_interpretability', 'mi_analysis_schema', 'idle_baseline', 'diagnostics', 'model_architecture_provenance'):
             if field in saved_meta:
                 metadata[field] = saved_meta[field]
             else:
@@ -4331,17 +4074,17 @@ if __name__ == '__main__':
         def pct(x):
             return f'{x:.2f}%' if pd.notna(x) else 'unavailable'
         if summary['pass_at_1_evaluated']:
-            print(f'APPS Pass@1 = {pct(summary["pass_at_1_percent"])} '
+            print(f'LeetCodeDataset Pass@1 = {pct(summary["pass_at_1_percent"])} '
                   f'({verified_correct}/{summary["pass_at_1_denominator"]}; policy={PASS_AT_1_POLICY})')
         else:
-            print(f'APPS Pass@1 = UNAVAILABLE under strict policy: {n_evaluated}/{len(sessions)} graded.')
+            print(f'LeetCodeDataset Pass@1 = UNAVAILABLE under strict policy: {n_evaluated}/{len(sessions)} graded.')
         print(f'  Grading coverage: {n_evaluated}/{len(sessions)} tasks ({pct(summary["evaluation_coverage_percent"])})')
         print(f'  exclude_ungraded   : {pct(summary["pass_at_1_exclude_ungraded_percent"])} ({verified_correct}/{n_evaluated})')
         print(f'  unknown_as_failure : {pct(summary["pass_at_1_unknown_as_failure_percent"])} ({verified_correct}/{len(sessions)})')
         print(f'  strict             : {pct(summary["pass_at_1_strict_percent"])}')
-        if pd.notna(summary.get('pass_at_1_original_apps_harness_percent', np.nan)):
-            print(f'  original in-process APPS harness, same graded tasks: '
-                  f'{pct(summary["pass_at_1_original_apps_harness_percent"])}')
+        if pd.notna(summary.get('pass_at_1_secondary_harness_percent', np.nan)):
+            print(f'  secondary harness, same graded tasks: '
+                  f'{pct(summary["pass_at_1_secondary_harness_percent"])}')
         if not all_evaluated:
             print('  See ungraded_tasks.csv for why each ungraded task could not be scored.')
     if RESUME:
