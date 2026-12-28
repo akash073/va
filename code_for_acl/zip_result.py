@@ -71,6 +71,8 @@ INCLUDE_COMPARE_OUTPUTS = True      # <root>/cross_platform_compare/ (CODEEVAL_M
 
 VERIFY_ZIP = True
 COMPRESSION_LEVEL = 3
+MAX_PART_BYTES = 1_000_000_000  # uncompressed payload target
+MAX_PART_FILES = 10_000
 INCLUDE_VECTORS = False  # Preserve original selection; True for activation CKA/cosine analyses.
 
 # ============================================================
@@ -368,109 +370,160 @@ def unzip_archive(archive, destination):
     print('Extraction completed; CRC and available SHA-256 checks passed:', dest)
 
 
-def zip_dataset(dataset, root):
-    root = Path(root)
-    print("\n" + "=" * 80 + f"\nDATASET: {dataset}\nSOURCE:  {root}\n" + "=" * 80)
-    if not root.is_dir():
-        print("SKIPPED: dataset directory does not exist.")
-        return None
-    runs = discover_runs(root)
-    if not runs:
-        print("SKIPPED: no run folder found (none holds all_attempts.jsonl, metadata.json, all_attempts.csv or mi_replay/)"
-              + (f" for run {ZIP_ONLY_RUN_ID}" if ZIP_ONLY_RUN_ID else "")
-              + (f" for models {MODEL_IDS}" if MODEL_IDS else "") + ".")
-        show_tree(root)
-        return None
-    print(f"Runs: {len(runs)}")
-    for r in runs:
-        print(f"  {r['gpu']} | {r['model']} | {r['run_id']}")
-
-    files, missing = collect(root, runs)
-    if not files:
-        print("SKIPPED: none of the MI files were found.")
-        return None
-
-    stamp = datetime.now().strftime("%Y%m%dT%H%M%S")
-    label = ZIP_ONLY_RUN_ID or "ALL_RUNS"
-    archive = OUTPUT_DIR / f"{dataset}_MI_{LEVEL}_{label}_{stamp}.zip"
-    n = 1
-    while archive.exists():
-        archive = OUTPUT_DIR / f"{dataset}_MI_{LEVEL}_{label}_{stamp}_{n}.zip"
-        n += 1
-    partial = archive.with_name(archive.name + ".partial")
-
-    manifest, failed, total = [], [], 0
+def write_part(archive, items, missing):
+    partial = archive.with_suffix('.zip.partial')
+    manifest = []
     try:
-        validate_names(list(files) + ["MANIFEST.csv", "MISSING.csv"])
-        with zipfile.ZipFile(winpath(partial), "w", compression=zipfile.ZIP_DEFLATED,
-                             compresslevel=COMPRESSION_LEVEL, allowZip64=True) as zf:
-            for i, (arc, src) in enumerate(sorted(files.items()), 1):
+        with zipfile.ZipFile(winpath(partial), 'w', compression=zipfile.ZIP_DEFLATED,
+                             compresslevel=COMPRESSION_LEVEL, allowZip64=False) as zf:
+            for i, (arc, src, expected_size) in enumerate(items, 1):
                 if src.is_symlink():
-                    raise ValueError(f"Symbolic link not supported: {src}")
+                    raise ValueError(f'Symbolic link: {src}')
                 before = os.stat(winpath(src))
-                h = hashlib.sha256()
-                size = 0
+                if before.st_size != expected_size:
+                    raise RuntimeError(f'Source changed: {src}')
+                h = hashlib.sha256(); size = 0
                 info = zipfile.ZipInfo(arc)
-                info.compress_type = (zipfile.ZIP_STORED if src.name.lower().endswith(ALREADY_COMPRESSED)
-                                      else zipfile.ZIP_DEFLATED)
-                info.file_size = before.st_size
-                with open(winpath(src), "rb") as source, zf.open(info, "w", force_zip64=before.st_size >= 2**31) as target:
-                    for block in iter(lambda: source.read(1 << 20), b""):
-                        target.write(block)
-                        h.update(block)
-                        size += len(block)
+                info.compress_type = zipfile.ZIP_STORED if src.name.lower().endswith(ALREADY_COMPRESSED) else zipfile.ZIP_DEFLATED
+                info.file_size = expected_size
+                with open(winpath(src), 'rb') as source, zf.open(info, 'w') as target:
+                    for block in iter(lambda: source.read(1 << 20), b''):
+                        target.write(block); h.update(block); size += len(block)
                 after = os.stat(winpath(src))
-                if size != before.st_size or (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
-                    raise RuntimeError(f"Source changed during archiving: {src}; stop active experiments first.")
+                if size != expected_size or before.st_mtime_ns != after.st_mtime_ns or after.st_size != size:
+                    raise RuntimeError(f'Source changed: {src}')
                 manifest.append(dict(path=arc, bytes=size, sha256=h.hexdigest()))
-                total += size
-                if i % 100 == 0 or i == len(files):
-                    print(f"[{i}/{len(files)}] {arc}", flush=True)
-            zf.writestr("MANIFEST.csv", csv_bytes(manifest, ["path", "bytes", "sha256"]))
-            zf.writestr("MISSING.csv", csv_bytes(missing, ["gpu", "model", "run_id", "missing"]))
-        if VERIFY_ZIP:
-            verify_archive(partial)
+                if i % 100 == 0 or i == len(items):
+                    print(f'{archive.name}: {i}/{len(items)}', flush=True)
+            zf.writestr('MANIFEST.csv', csv_bytes(manifest, ['path','bytes','sha256']))
+            zf.writestr('MISSING.csv', csv_bytes(missing, ['gpu','model','run_id','missing']))
+        with open(winpath(partial), 'rb+') as f:
+            os.fsync(f.fileno())
+        verify_archive(partial)
         os.replace(winpath(partial), winpath(archive))
     except BaseException:
         if os.path.exists(winpath(partial)):
             os.unlink(winpath(partial))
         raise
+    return dict(archive=archive.name, bytes=archive.stat().st_size, sha256=sha256(archive), files=len(items))
 
-    print("\n" + "-" * 80)
-    print(f"Runs: {len(runs)} | files: {len(manifest)} | failed: {len(failed)} | "
-          f"{total / 2**20:.1f} MB -> {archive.stat().st_size / 2**20:.1f} MB")
-    by_folder = {}
-    for m in manifest:
-        key = m["path"].rsplit("/", 1)[-1].split("_")[-1] if "/mi_replay/" in m["path"] else m["path"].rsplit("/", 1)[-1]
-        by_folder[key] = by_folder.get(key, 0) + 1
-    for k, v in sorted(by_folder.items()):
-        print(f"  {k:35s} {v:6d}")
-    if missing:
-        print(f"\nWARNING: {len(missing)} expected file types are missing (see MISSING.csv in the ZIP):")
-        for m in missing[:20]:
-            print(f"  {m['gpu']} | {m['model']} | {m['run_id']} | {m['missing']}")
-    if failed:
-        report = archive.with_suffix(".failed_files.txt")
-        report.write_text("\n".join(failed), encoding="utf-8")
-        print(f"WARNING: some files could not be read; see {report}")
-    print(f"\nSaved to: {archive}")
-    return archive
+
+def zip_dataset(dataset, root):
+    root = Path(root)
+    if not root.is_dir():
+        print(f'SKIPPED: {root} does not exist'); return None
+    runs = discover_runs(root)
+    if not runs:
+        show_tree(root); return None
+    files, missing = collect(root, runs)
+    if not files:
+        print(f'SKIPPED: no selected files in {root}'); return None
+    validate_names(list(files) + ['MANIFEST.csv','MISSING.csv'])
+    groups = {}
+    for arc, src in sorted(files.items()):
+        # Use the actual discovered run ancestry, not a guessed path layout.
+        run = next((r for r in runs if r['run_dir'] in src.parents), None)
+        group = (run['gpu'], run['model']) if run else ('compare','outputs')
+        size = os.stat(winpath(src)).st_size
+        if size > MAX_PART_BYTES:
+            raise ValueError(f'Individual file exceeds part target: {src} ({size} bytes). Increase MAX_PART_BYTES cautiously or split the source separately.')
+        groups.setdefault(group, []).append((arc, src, size))
+    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    batch = Path(tempfile.mkdtemp(prefix=f'{dataset}_{datetime.now():%Y%m%dT%H%M%S}_', dir=OUTPUT_DIR))
+    rows = []
+    for gi, (group, items) in enumerate(sorted(groups.items()), 1):
+        parts = []; current = []; total = 0
+        for item in items:
+            if current and (total + item[2] > MAX_PART_BYTES or len(current) >= MAX_PART_FILES):
+                parts.append(current); current = []; total = 0
+            current.append(item); total += item[2]
+        if current: parts.append(current)
+        for pi, part in enumerate(parts, 1):
+            name = f'{dataset}_g{gi:03d}_part{pi:04d}.zip'
+            row = write_part(batch/name, part, [m for m in missing if (m['gpu'],m['model']) == group])
+            row.update(gpu=group[0], model=group[1]); rows.append(row)
+    # Publish completion index LAST. A batch without it is incomplete.
+    (batch/'SHA256SUMS.txt').write_text(''.join(f"{r['sha256']}  {r['archive']}\n" for r in rows), encoding='utf-8')
+    tmp = batch/'archive_manifest.csv.partial'
+    tmp.write_bytes(csv_bytes(rows, ['archive','bytes','sha256','files','gpu','model']))
+    os.replace(winpath(tmp), winpath(batch/'archive_manifest.csv'))
+    print(f'COMPLETE: {len(rows)} independent ZIP files -> {batch}')
+    return batch
+
+
+def batch_entries(batch):
+    batch = Path(batch)
+    with open(winpath(batch/'archive_manifest.csv'), encoding='utf-8-sig', newline='') as f:
+        rows = list(csv.DictReader(f))
+    names = [r['archive'] for r in rows]
+    validate_names(names)
+    if not names or any('/' in n or not n.endswith('.zip') for n in names):
+        raise ValueError('Invalid batch index')
+    if set(names) != {p.name for p in batch.glob('*.zip')}:
+        raise ValueError('Missing or unexpected ZIP parts')
+    for r in rows:
+        p = batch/r['archive']
+        if p.stat().st_size != int(r['bytes']) or sha256(p) != r['sha256']:
+            raise ValueError(f'Transfer checksum or size mismatch: {p}')
+        yield p
+
+
+def verify_batch(batch):
+    for p in batch_entries(batch):
+        verify_archive(p)
+    print('All batch parts verified.')
+
+
+def unzip_batch(batch, destination):
+    parts = list(batch_entries(batch))
+    dest = Path(os.path.abspath(destination))
+    if os.path.lexists(winpath(dest)):
+        raise FileExistsError(f'Choose a new destination: {dest}')
+    names = []; required = 0
+    for p in parts:
+        with zipfile.ZipFile(winpath(p)) as zf:
+            manifest_for(zf)
+            for info in zf.infolist():
+                if info.filename not in ('MANIFEST.csv','MISSING.csv') and not info.is_dir():
+                    names.append(info.filename)
+                required += info.file_size
+    validate_names(names + ['_archive_manifests/index.csv'])
+    os.makedirs(winpath(dest.parent), exist_ok=True)
+    if shutil.disk_usage(winpath(dest.parent)).free < required:
+        raise OSError('Insufficient disk space for batch')
+    stage = Path(tempfile.mkdtemp(prefix='.mi_batch_', dir=winpath(dest.parent)))
+    try:
+        for p in parts:
+            with zipfile.ZipFile(winpath(p)) as zf:
+                manifest = manifest_for(zf)
+                for info in zf.infolist():
+                    if info.is_dir(): continue
+                    name = info.filename
+                    target = (stage/'_archive_manifests'/p.stem/name if name in ('MANIFEST.csv','MISSING.csv') else stage.joinpath(*name.split('/')))
+                    os.makedirs(winpath(target.parent), exist_ok=True)
+                    h = hashlib.sha256()
+                    with zf.open(info) as source, open(winpath(target), 'xb') as out:
+                        for block in iter(lambda: source.read(1 << 20), b''):
+                            out.write(block); h.update(block)
+                    if name in manifest and h.hexdigest() != manifest[name][1]:
+                        raise ValueError(f'Checksum mismatch: {name}')
+            print(f'Extracted {p.name}', flush=True)
+        shutil.copyfile(winpath(Path(batch)/'archive_manifest.csv'), winpath(stage/'_archive_manifests'/'index.csv'))
+        if os.path.lexists(winpath(dest)): raise FileExistsError(dest)
+        os.rename(winpath(stage), winpath(dest))
+    except BaseException:
+        shutil.rmtree(winpath(stage), ignore_errors=True); raise
+    print(f'Batch extracted and verified: {dest}')
 
 
 def main():
-    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-    print("=" * 80 + "\nZIP MI RESULTS ONLY (no model execution, inference, grading or downloads)\n" + "=" * 80)
-    print(f"Level: {LEVEL} | run: {ZIP_ONLY_RUN_ID or 'ALL'} | models: {MODEL_IDS or 'ALL'}")
-    archives = [a for d, r in DATASET_CONFIG.items() if (a := zip_dataset(d, r)) is not None]
-    print("\n" + "=" * 80)
-    for a in archives:
-        print(f"{a.name} | {a.stat().st_size / 2**20:.2f} MB")
-    print(f"ZIP files created: {len(archives)}" if archives else "No ZIP files were created.")
+    for dataset, root in DATASET_CONFIG.items():
+        zip_dataset(dataset, root)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="ZIP, verify and extract MI research results (Windows/Linux/WSL).")
-    parser.add_argument("mode", nargs="?", choices=["zip", "unzip", "verify"], default="zip")
+    parser.add_argument("mode", nargs="?", choices=["zip", "unzip", "verify", "verify-batch", "unzip-batch"], default="zip")
     parser.add_argument("archive", nargs="?", help="ZIP file for unzip or verify")
     parser.add_argument("destination", nargs="?", help="New directory for unzip")
     args = parser.parse_args()
@@ -478,11 +531,11 @@ if __name__ == "__main__":
         if args.archive or args.destination:
             parser.error("Configure DATASET_CONFIG in the script for zip mode.")
         main()
-    elif args.mode == "verify":
+    elif args.mode in ("verify", "verify-batch"):
         if not args.archive or args.destination:
             parser.error("verify requires one ZIP filename")
-        verify_archive(args.archive)
+        (verify_batch if args.mode == "verify-batch" else verify_archive)(args.archive)
     else:
         if not args.archive or not args.destination:
             parser.error("unzip requires a ZIP filename and a new output folder")
-        unzip_archive(args.archive, args.destination)
+        (unzip_batch if args.mode == "unzip-batch" else unzip_archive)(args.archive, args.destination)
