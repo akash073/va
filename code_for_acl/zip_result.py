@@ -20,9 +20,18 @@ Each ZIP also holds MANIFEST.csv (every file with size and SHA-256) and MISSING.
 so a missing GPU or file is visible before any analysis.
 
 Run:
-    python zip_mi_results.py
+    python zip_mi_windows.py zip
+    python zip_mi_windows.py verify archive.zip
+    python zip_mi_windows.py unzip archive.zip NEW_OUTPUT_FOLDER
 """
 
+import argparse
+import os
+import re
+import shutil
+import stat
+import unicodedata
+import tempfile
 import csv
 import fnmatch
 import hashlib
@@ -61,7 +70,8 @@ INCLUDE_ACCURACY = True             # pass@1, to confirm behaviour was identical
 INCLUDE_COMPARE_OUTPUTS = True      # <root>/cross_platform_compare/ (CODEEVAL_MODE=compare results)
 
 VERIFY_ZIP = True
-COMPRESSION_LEVEL = 6
+COMPRESSION_LEVEL = 3
+INCLUDE_VECTORS = False  # Preserve original selection; True for activation CKA/cosine analyses.
 
 # ============================================================
 # FILE PATTERNS (matched against the path inside the run folder)
@@ -102,6 +112,8 @@ def wanted_patterns():
     if LEVEL not in ("essential", "recommended"):
         raise ValueError('LEVEL must be "essential" or "recommended"')
     patterns = list(ESSENTIAL) + (RECOMMENDED if LEVEL == "recommended" else [])
+    if INCLUDE_VECTORS:
+        patterns.append("mi_replay/*_vectors.npz")
     for switch, pats in OPTIONAL.items():
         if globals()[switch]:
             patterns += pats
@@ -195,11 +207,13 @@ def collect(root, runs):
             if not path.is_file():
                 continue
             rel = path.relative_to(run["run_dir"]).as_posix()
+            if "previous_results_backup" in Path(rel).parts:
+                continue
             pat = matches(rel, patterns)
             if pat:
                 files[path.relative_to(root).as_posix()] = path
                 found.add(pat)
-        for pat in EXPECTED:
+        for pat in EXPECTED + (["mi_replay/*_vectors.npz"] if INCLUDE_VECTORS else []):
             if pat not in found:
                 missing.append(dict(gpu=run["gpu"], model=run["model"], run_id=run["run_id"], missing=pat))
     if INCLUDE_COMPARE_OUTPUTS:
@@ -229,6 +243,130 @@ def csv_bytes(rows, fields):
 # ============================================================
 # ZIP
 # ============================================================
+
+def winpath(path):
+    """Extended-length absolute paths on Windows; works for local and UNC paths."""
+    p = os.path.abspath(os.fspath(path))
+    if os.name != "nt" or p.startswith("\\\\?\\"):
+        return p
+    if p.startswith("\\\\"):
+        return "\\\\?\\UNC\\" + p[2:]
+    return "\\\\?\\" + p
+
+
+def validate_names(names):
+    """Reject unsafe/Windows-incompatible names rather than silently rename research files."""
+    seen = {}
+    files = set()
+    dirs = set()
+    for name in names:
+        parts = name.rstrip('/').split('/')
+        if not name or '\\' in name or any(not p or p in ('.', '..') for p in parts):
+            raise ValueError(f"Unsafe archive path: {name!r}")
+        for p in parts:
+            stem = p.split('.')[0].rstrip(' ').upper()
+            if (re.search(r'[<>:"|?*\x00-\x1f]', p) or p.endswith((' ', '.')) or
+                stem in {'CON','PRN','AUX','NUL','CONIN$','CONOUT$'} or
+                re.fullmatch(r'(COM|LPT)[1-9¹²³]', stem) or len(p.encode('utf-16-le'))//2 > 255):
+                raise ValueError(f"Windows-incompatible path component: {p!r} in {name!r}")
+        for i in range(1, len(parts)+1):
+            original = '/'.join(parts[:i])
+            key = unicodedata.normalize('NFC', original).casefold()
+            if key in seen and seen[key] != original:
+                raise ValueError(f"Windows filename collision: {seen[key]!r}, {original!r}")
+            seen[key] = original
+            if i < len(parts):
+                if key in files:
+                    raise ValueError(f"File/directory collision: {name!r}")
+                dirs.add(key)
+        key = unicodedata.normalize('NFC', '/'.join(parts)).casefold()
+        if not name.endswith('/'):
+            if key in files or key in dirs:
+                raise ValueError(f"Duplicate or file/directory collision: {name!r}")
+            files.add(key)
+        elif key in files:
+            raise ValueError(f"File/directory collision: {name!r}")
+        else:
+            dirs.add(key)
+
+
+def manifest_for(zf):
+    infos = zf.infolist()
+    validate_names([i.filename for i in infos])
+    if len({i.filename for i in infos}) != len(infos):
+        raise ValueError('Duplicate ZIP entries')
+    for i in infos:
+        if stat.S_ISLNK(i.external_attr >> 16):
+            raise ValueError(f'Symbolic link in archive: {i.filename}')
+    if 'MANIFEST.csv' not in zf.namelist():
+        print('No MANIFEST.csv: CRC verification only.')
+        return {}
+    with zf.open('MANIFEST.csv') as f:
+        rows = list(csv.DictReader(io.TextIOWrapper(f, encoding='utf-8-sig', newline='')))
+    manifest = {r['path']: (int(r['bytes']), r['sha256'].lower()) for r in rows}
+    expected = {i.filename for i in infos if not i.is_dir()} - {'MANIFEST.csv', 'MISSING.csv'}
+    if len(manifest) != len(rows) or set(manifest) != expected:
+        raise ValueError('MANIFEST.csv does not match archive entries.')
+    for name, (size, digest) in manifest.items():
+        if size != zf.getinfo(name).file_size or not re.fullmatch('[0-9a-f]{64}', digest):
+            raise ValueError(f'Invalid manifest row: {name}')
+    return manifest
+
+
+def verify_archive(path):
+    with zipfile.ZipFile(winpath(path)) as zf:
+        manifest = manifest_for(zf)
+        for info in zf.infolist():
+            if info.is_dir():
+                continue
+            h = hashlib.sha256()
+            with zf.open(info) as f:
+                for block in iter(lambda: f.read(1 << 20), b''):
+                    h.update(block)
+            if info.filename in manifest and h.hexdigest() != manifest[info.filename][1]:
+                raise ValueError(f'SHA-256 mismatch: {info.filename}')
+    print('ZIP integrity: PASSED (CRC' + (' + SHA-256)' if manifest else ')'))
+
+
+def unzip_archive(archive, destination):
+    """Extract into a NEW directory; never overwrite existing data. Remove partial output on error."""
+    dest = Path(os.path.abspath(destination))
+    if os.path.lexists(winpath(dest)):
+        raise FileExistsError(f'Choose a new extraction folder: {dest}')
+    os.makedirs(winpath(dest.parent), exist_ok=True)
+    with zipfile.ZipFile(winpath(archive)) as zf:
+        manifest = manifest_for(zf)
+        infos = zf.infolist()
+        required = sum(i.file_size for i in infos)
+        if shutil.disk_usage(winpath(dest.parent)).free < required:
+            raise OSError(f'Insufficient free space: need at least {required / 2**30:.2f} GiB')
+        print(f'Extracting {len(infos)} entries, {required / 2**30:.2f} GiB -> {dest}')
+        # Private new directory avoids traversing pre-existing junctions/symlinks within destination.
+        stage = Path(tempfile.mkdtemp(prefix='.mi_extract_', dir=winpath(dest.parent)))
+        try:
+            for n, info in enumerate(infos, 1):
+                target = stage.joinpath(*info.filename.rstrip('/').split('/'))
+                if info.is_dir():
+                    os.makedirs(winpath(target), exist_ok=True)
+                    continue
+                os.makedirs(winpath(target.parent), exist_ok=True)
+                h = hashlib.sha256()
+                with zf.open(info) as source, open(winpath(target), 'xb') as out:
+                    for block in iter(lambda: source.read(1 << 20), b''):
+                        out.write(block)
+                        h.update(block)
+                if info.filename in manifest and h.hexdigest() != manifest[info.filename][1]:
+                    raise ValueError(f'SHA-256 mismatch: {info.filename}')
+                if n % 100 == 0 or n == len(infos):
+                    print(f'Extracted {n}/{len(infos)}', flush=True)
+            if os.path.lexists(winpath(dest)):
+                raise FileExistsError(f'Destination appeared during extraction: {dest}')
+            os.rename(winpath(stage), winpath(dest))
+        except BaseException:
+            shutil.rmtree(winpath(stage), ignore_errors=True)
+            raise
+    print('Extraction completed; CRC and available SHA-256 checks passed:', dest)
+
 
 def zip_dataset(dataset, root):
     root = Path(root)
@@ -263,34 +401,40 @@ def zip_dataset(dataset, root):
 
     manifest, failed, total = [], [], 0
     try:
-        with zipfile.ZipFile(partial, "w", compression=zipfile.ZIP_DEFLATED,
+        validate_names(list(files) + ["MANIFEST.csv", "MISSING.csv"])
+        with zipfile.ZipFile(winpath(partial), "w", compression=zipfile.ZIP_DEFLATED,
                              compresslevel=COMPRESSION_LEVEL, allowZip64=True) as zf:
             for i, (arc, src) in enumerate(sorted(files.items()), 1):
-                try:
-                    size = src.stat().st_size
-                    kind = zipfile.ZIP_STORED if src.name.lower().endswith(ALREADY_COMPRESSED) else zipfile.ZIP_DEFLATED
-                    zf.write(src, arcname=arc, compress_type=kind)
-                    manifest.append(dict(path=arc, bytes=size, sha256=sha256(src)))
-                    total += size
-                    print(f"[{i}/{len(files)}] {arc}")
-                except OSError as exc:
-                    failed.append(f"{src}: {exc}")
+                if src.is_symlink():
+                    raise ValueError(f"Symbolic link not supported: {src}")
+                before = os.stat(winpath(src))
+                h = hashlib.sha256()
+                size = 0
+                info = zipfile.ZipInfo(arc)
+                info.compress_type = (zipfile.ZIP_STORED if src.name.lower().endswith(ALREADY_COMPRESSED)
+                                      else zipfile.ZIP_DEFLATED)
+                info.file_size = before.st_size
+                with open(winpath(src), "rb") as source, zf.open(info, "w", force_zip64=before.st_size >= 2**31) as target:
+                    for block in iter(lambda: source.read(1 << 20), b""):
+                        target.write(block)
+                        h.update(block)
+                        size += len(block)
+                after = os.stat(winpath(src))
+                if size != before.st_size or (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
+                    raise RuntimeError(f"Source changed during archiving: {src}; stop active experiments first.")
+                manifest.append(dict(path=arc, bytes=size, sha256=h.hexdigest()))
+                total += size
+                if i % 100 == 0 or i == len(files):
+                    print(f"[{i}/{len(files)}] {arc}", flush=True)
             zf.writestr("MANIFEST.csv", csv_bytes(manifest, ["path", "bytes", "sha256"]))
             zf.writestr("MISSING.csv", csv_bytes(missing, ["gpu", "model", "run_id", "missing"]))
-        if not manifest:
-            raise RuntimeError("no files were archived")
         if VERIFY_ZIP:
-            with zipfile.ZipFile(partial) as zf:
-                bad = zf.testzip()
-            if bad is not None:
-                raise RuntimeError(f"corrupted entry: {bad}")
-            print("ZIP integrity: PASSED")
-        partial.replace(archive)
-    except Exception as exc:
-        print(f"\nZIP CREATION FAILED: {exc}")
-        if partial.exists():
-            partial.unlink()
-        return None
+            verify_archive(partial)
+        os.replace(winpath(partial), winpath(archive))
+    except BaseException:
+        if os.path.exists(winpath(partial)):
+            os.unlink(winpath(partial))
+        raise
 
     print("\n" + "-" * 80)
     print(f"Runs: {len(runs)} | files: {len(manifest)} | failed: {len(failed)} | "
@@ -325,4 +469,20 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    parser = argparse.ArgumentParser(description="ZIP, verify and extract MI research results (Windows/Linux/WSL).")
+    parser.add_argument("mode", nargs="?", choices=["zip", "unzip", "verify"], default="zip")
+    parser.add_argument("archive", nargs="?", help="ZIP file for unzip or verify")
+    parser.add_argument("destination", nargs="?", help="New directory for unzip")
+    args = parser.parse_args()
+    if args.mode == "zip":
+        if args.archive or args.destination:
+            parser.error("Configure DATASET_CONFIG in the script for zip mode.")
+        main()
+    elif args.mode == "verify":
+        if not args.archive or args.destination:
+            parser.error("verify requires one ZIP filename")
+        verify_archive(args.archive)
+    else:
+        if not args.archive or not args.destination:
+            parser.error("unzip requires a ZIP filename and a new output folder")
+        unzip_archive(args.archive, args.destination)
