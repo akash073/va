@@ -3,3 +3,6 @@ data/**/*
 code_for_acl/codeeval_2025/**/*
 code_for_acl/apps_2021/**/*
 analysis/**/*
+
+30samples/codeeval_2025/**/*
+30samples/apps_2021/**/*
