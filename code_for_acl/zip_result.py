@@ -48,8 +48,8 @@ BASE = Path(__file__).resolve().parent if "__file__" in globals() else Path.cwd(
 OUTPUT_DIR = BASE / "zipped_results"
 
 DATASET_CONFIG = {
-    "codeeval": BASE / "codeeval_2025",
-    # "leetcode": BASE / "leetcode_dataset_2025",
+    #"codeeval": BASE / "codeeval_2025",
+    "leetcode": BASE / "leetcode_2025",
     # "apps": BASE / "apps_2021",
 }
 
